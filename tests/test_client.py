@@ -504,21 +504,18 @@ class TestClientFunctional:
         assert actual[0]
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_executable(self, client: Client) -> None:
         actual = client.run_executable("whoami.exe")
         assert actual[0]
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_args(self, client: Client) -> None:
         actual = client.run_executable("cmd.exe", arguments="/c echo hello world")
         assert actual[0] == b"hello world\r\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_long_running(self, client: Client) -> None:
         arguments = "Write-Host first; Start-Sleep -Seconds 15; Write-Host second"
@@ -526,7 +523,6 @@ class TestClientFunctional:
         assert actual[0] == b"first\nsecond\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_stderr(self, client: Client) -> None:
         arguments = "/c echo first && echo second 1>&2 && echo third"
@@ -534,7 +530,6 @@ class TestClientFunctional:
         assert actual[0] == b"first \r\nthird\r\n"
         assert actual[1] == b"second  \r\n"
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_custom_stdout_stderr(self, client: Client) -> None:
         class OutputPipeList(OutputPipe):
@@ -554,7 +549,6 @@ class TestClientFunctional:
         assert actual[0] == [b"first \r\n", b"third\r\n"]
         assert actual[1] == [b"second  \r\n"]
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_stdout_stderr_writer(self, client: Client) -> None:
         stdout = io.BytesIO()
@@ -564,48 +558,41 @@ class TestClientFunctional:
         assert actual == (None, None, 0)
         assert stdout.getvalue() == b"first \r\nthird\r\n"
         assert stderr.getvalue() == b"second  \r\n"
-        time.sleep(1)
 
     def test_proc_discard_output(self, client: Client) -> None:
         arguments = "/c echo first && echo second 1>&2"
         actual = client.run_executable("cmd.exe", arguments=arguments, stdout=None, stderr=None)
         assert actual == (None, None, 0)
-        time.sleep(1)
 
     def test_proc_with_exit_code(self, client: Client) -> None:
         actual = client.run_executable("cmd.exe", arguments="/c exit 10")
         assert actual[0] == b""
         assert actual[1] == b""
         assert actual[2] == 10
-        time.sleep(1)
 
     def test_proc_limit_processor(self, client: Client) -> None:
         actual = client.run_executable("powershell.exe", arguments="Write-Host hello", processors=[1])
         assert actual[0] == b"hello\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_dont_load_profile(self, client: Client) -> None:
         actual = client.run_executable("powershell.exe", arguments="Write-Host done", load_profile=False)
         assert actual[0] == b"done\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_interactive(self, client: Client) -> None:
         actual = client.run_executable("powershell.exe", arguments="Write-Host done", interactive=True)
         assert actual[0] is None
         assert actual[1] is None
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_run_as_system(self, client: Client) -> None:
         actual = client.run_executable("whoami.exe", use_system_account=True)
         assert actual[0] == b"nt authority\\system\r\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_run_specific_user(self, client: Client) -> None:
         username = os.environ["PYPSEXEC_ALT_USERNAME"]
@@ -615,7 +602,6 @@ class TestClientFunctional:
         assert b"Medium Mandatory Level" in actual[0]
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_run_invalid_user(self, client: Client) -> None:
         with pytest.raises(PAExecException) as exc:
@@ -635,7 +621,6 @@ class TestClientFunctional:
         assert b"High Mandatory Level" in actual[0]
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_run_limited(self, client: Client) -> None:
         username = os.environ["PYPSEXEC_ALT_USERNAME"]
@@ -647,14 +632,12 @@ class TestClientFunctional:
         assert b"Medium Mandatory Level" in actual[0]
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_working_dir(self, client: Client) -> None:
         actual = client.run_executable("cmd.exe", arguments="/c cd", working_dir="C:\\Windows")
         assert actual[0] == b"C:\\Windows\r\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_higher_priority(self, client: Client) -> None:
         actual = client.run_executable(
@@ -663,7 +646,6 @@ class TestClientFunctional:
         assert actual[0] == b"hi\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_timeout(self, client: Client) -> None:
         start_time = time.time()
@@ -674,14 +656,12 @@ class TestClientFunctional:
         assert actual[0] == b""
         assert actual[1] == b""
         assert actual[2] == 4294967286  # -10 PAExec error (timeout expired)
-        time.sleep(1)
 
     def test_proc_with_stdin(self, client: Client) -> None:
         actual = client.run_executable("powershell.exe", arguments="-", stdin=b"Write-Host input\r\nexit 0\r\n")
         assert actual[0] == b"input\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_stdin_generator(self, client: Client) -> None:
         def stdin_generator():
@@ -693,7 +673,6 @@ class TestClientFunctional:
         assert actual[0] == b"input1\ninput2\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_reading_stdin_without_input(self, client: Client) -> None:
         # Would block until the timeout if stdin was not closed, the timeout is so the test fails instead of hanging.
@@ -705,7 +684,6 @@ class TestClientFunctional:
         assert actual[0] == b"0\r\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_reading_stdin_after_input(self, client: Client) -> None:
         actual = client.run_executable(
@@ -717,7 +695,6 @@ class TestClientFunctional:
         assert actual[0] == b"got line1\r\ngot line2\r\n"
         assert actual[1] == b""
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_large_stdin_read_after_close(self, client: Client) -> None:
         # More than the named pipe buffer, data still buffered when our end is closed must still reach the process.
@@ -730,7 +707,6 @@ class TestClientFunctional:
         )
         assert actual[0] == b"4096\r\n"
         assert actual[2] == 0
-        time.sleep(1)
 
     def test_proc_with_async(self, client: Client) -> None:
         start_time = time.time()
@@ -742,7 +718,6 @@ class TestClientFunctional:
         # this is the pid of the async process so don't know in advance so just
         # make sure it isn't 0
         assert actual[2] != 0
-        time.sleep(1)
 
     @pytest.mark.parametrize("wow, expected", [(None, 8), (False, 8), (True, 4)])
     def test_process_architecture(self, wow: bool | None, expected: int, client: Client) -> None:
