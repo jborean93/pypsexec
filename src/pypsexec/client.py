@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
@@ -7,18 +6,15 @@ import os
 import socket
 import time
 import uuid
-
 from queue import Empty
 
 from smbprotocol.connection import (
     Connection,
     NtStatus,
 )
-
 from smbprotocol.exceptions import (
     SMBResponseException,
 )
-
 from smbprotocol.open import (
     CreateDisposition,
     CreateOptions,
@@ -30,11 +26,9 @@ from smbprotocol.open import (
     Open,
     ShareAccess,
 )
-
 from smbprotocol.session import (
     Session,
 )
-
 from smbprotocol.tree import (
     TreeConnect,
 )
@@ -42,7 +36,6 @@ from smbprotocol.tree import (
 from pypsexec.exceptions import (
     PypsexecException,
 )
-
 from pypsexec.paexec import (
     PAExecMsg,
     PAExecMsgId,
@@ -54,52 +47,41 @@ from pypsexec.paexec import (
     get_unique_id,
     paexec_out_stream,
 )
-
 from pypsexec.pipe import (
     InputPipe,
     OutputPipeBytes,
     open_pipe,
 )
-
 from pypsexec.scmr import (
     EnumServiceState,
     Service,
     ServiceType,
 )
 
-
 log = logging.getLogger(__name__)
 
 
-class Client(object):
-
-    def __init__(self, server, username=None, password=None, port=445,
-                 encrypt=True):
+class Client:
+    def __init__(self, server, username=None, password=None, port=445, encrypt=True):
         self.server = server
         self.port = port
         self.pid = os.getpid()
         self.current_host = socket.gethostname()
         self.connection = Connection(uuid.uuid4(), server, port)
-        self.session = Session(self.connection, username, password,
-                               require_encryption=encrypt)
+        self.session = Session(self.connection, username, password, require_encryption=encrypt)
 
         self.service_name = "PAExec-%d-%s" % (self.pid, self.current_host)
-        log.info("Creating PyPsexec Client with unique name: %s"
-                 % self.service_name)
+        log.info("Creating PyPsexec Client with unique name: %s" % self.service_name)
         self._exe_file = "%s.exe" % self.service_name
-        self._stdout_pipe_name = "PaExecOut%s%d"\
-                                 % (self.current_host, self.pid)
-        self._stderr_pipe_name = "PaExecErr%s%d"\
-                                 % (self.current_host, self.pid)
+        self._stdout_pipe_name = "PaExecOut%s%d" % (self.current_host, self.pid)
+        self._stderr_pipe_name = "PaExecErr%s%d" % (self.current_host, self.pid)
         self._stdin_pipe_name = "PaExecIn%s%d" % (self.current_host, self.pid)
         self._unique_id = get_unique_id(self.pid, self.current_host)
-        log.info("Generated unique ID for PyPsexec Client: %d"
-                 % self._unique_id)
+        log.info("Generated unique ID for PyPsexec Client: %d" % self._unique_id)
         self._service = Service(self.service_name, self.session)
 
     def connect(self, timeout=60):
-        log.info("Setting up SMB Connection to %s:%d"
-                 % (self.server, self.port))
+        log.info("Setting up SMB Connection to %s:%d" % (self.server, self.port))
         self.connection.connect(timeout=timeout)
         log.info("Authenticating SMB Session")
         self.session.connect()
@@ -118,21 +100,21 @@ class Client(object):
         self._service.delete()
 
         # copy across the PAExec payload to C:\Windows\
-        smb_tree = TreeConnect(self.session,
-                               r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
         paexec_file = Open(smb_tree, self._exe_file)
         log.debug("Creating open to PAExec file")
-        paexec_file.create(ImpersonationLevel.Impersonation,
-                           FilePipePrinterAccessMask.FILE_WRITE_DATA,
-                           FileAttributes.FILE_ATTRIBUTE_NORMAL,
-                           ShareAccess.FILE_SHARE_READ,
-                           CreateDisposition.FILE_OVERWRITE_IF,
-                           CreateOptions.FILE_NON_DIRECTORY_FILE)
-        log.info("Creating PAExec executable at %s\\%s"
-                 % (smb_tree.share_name, self._exe_file))
-        for (data, o) in paexec_out_stream(self.connection.max_write_size):
+        paexec_file.create(
+            ImpersonationLevel.Impersonation,
+            FilePipePrinterAccessMask.FILE_WRITE_DATA,
+            FileAttributes.FILE_ATTRIBUTE_NORMAL,
+            ShareAccess.FILE_SHARE_READ,
+            CreateDisposition.FILE_OVERWRITE_IF,
+            CreateOptions.FILE_NON_DIRECTORY_FILE,
+        )
+        log.info("Creating PAExec executable at %s\\%s" % (smb_tree.share_name, self._exe_file))
+        for data, o in paexec_out_stream(self.connection.max_write_size):
             paexec_file.write(data, o)
         log.debug("Closing open to PAExec file")
         paexec_file.close(False)
@@ -140,7 +122,7 @@ class Client(object):
         smb_tree.disconnect()
 
         # create the PAExec service
-        service_path = r'"%SystemRoot%\{0}" -service'.format(self._exe_file)
+        service_path = rf'"%SystemRoot%\{self._exe_file}" -service'
         log.info("Creating PAExec service %s" % self.service_name)
         self._service.create(service_path)
 
@@ -155,8 +137,7 @@ class Client(object):
         self._service.delete()
 
         # delete the PAExec executable
-        smb_tree = TreeConnect(self.session,
-                               r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
         log.info("Creating open to PAExec file with delete on close flags")
@@ -176,41 +157,36 @@ class Client(object):
         """
         scmr = self._service._scmr
         services = scmr.enum_services_status_w(
-            self._service._scmr_handle,
-            ServiceType.SERVICE_WIN32_OWN_PROCESS,
-            EnumServiceState.SERVICE_STATE_ALL)
+            self._service._scmr_handle, ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL
+        )
         for service in services:
-            if service['service_name'].lower().startswith("paexec"):
-                svc = Service(service['service_name'], self.session)
+            if service["service_name"].lower().startswith("paexec"):
+                svc = Service(service["service_name"], self.session)
                 svc.open()
                 svc.delete()
 
-        smb_tree = TreeConnect(self.session,
-                               r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
         smb_tree.connect()
 
         share = Open(smb_tree, "")
         query_msgs = [
-            share.create(ImpersonationLevel.Impersonation,
-                         DirectoryAccessMask.FILE_READ_ATTRIBUTES |
-                         DirectoryAccessMask.SYNCHRONIZE |
-                         DirectoryAccessMask.FILE_LIST_DIRECTORY,
-                         FileAttributes.FILE_ATTRIBUTE_DIRECTORY,
-                         ShareAccess.FILE_SHARE_READ |
-                         ShareAccess.FILE_SHARE_WRITE |
-                         ShareAccess.FILE_SHARE_DELETE,
-                         CreateDisposition.FILE_OPEN,
-                         CreateOptions.FILE_DIRECTORY_FILE,
-                         send=False),
-            share.query_directory("PAExec-*.exe",
-                                  FileInformationClass.FILE_NAMES_INFORMATION,
-                                  send=False),
-            share.close(False, send=False)
+            share.create(
+                ImpersonationLevel.Impersonation,
+                DirectoryAccessMask.FILE_READ_ATTRIBUTES
+                | DirectoryAccessMask.SYNCHRONIZE
+                | DirectoryAccessMask.FILE_LIST_DIRECTORY,
+                FileAttributes.FILE_ATTRIBUTE_DIRECTORY,
+                ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE | ShareAccess.FILE_SHARE_DELETE,
+                CreateDisposition.FILE_OPEN,
+                CreateOptions.FILE_DIRECTORY_FILE,
+                send=False,
+            ),
+            share.query_directory("PAExec-*.exe", FileInformationClass.FILE_NAMES_INFORMATION, send=False),
+            share.close(False, send=False),
         ]
-        query_reqs = self.connection.send_compound([x[0] for x in query_msgs],
-                                                   self.session.session_id,
-                                                   smb_tree.tree_connect_id,
-                                                   related=True)
+        query_reqs = self.connection.send_compound(
+            [x[0] for x in query_msgs], self.session.session_id, smb_tree.tree_connect_id, related=True
+        )
         # receive response for open and close
         query_msgs[0][1](query_reqs[0])
         query_msgs[2][1](query_reqs[2])
@@ -223,19 +199,33 @@ class Client(object):
             files = []
 
         for file in files:
-            file_name = file['file_name'].get_value().decode('utf-16-le')
+            file_name = file["file_name"].get_value().decode("utf-16-le")
             self._delete_file(smb_tree, file_name)
 
-    def run_executable(self, executable, arguments=None, processors=None,
-                       asynchronous=False, load_profile=True,
-                       interactive_session=0, interactive=False,
-                       run_elevated=False, run_limited=False, username=None,
-                       password=None, use_system_account=False,
-                       working_dir=None, show_ui_on_win_logon=False,
-                       priority=ProcessPriority.NORMAL_PRIORITY_CLASS,
-                       remote_log_path=None, timeout_seconds=0,
-                       stdout=OutputPipeBytes, stderr=OutputPipeBytes,
-                       stdin=None, wow64=False):
+    def run_executable(
+        self,
+        executable,
+        arguments=None,
+        processors=None,
+        asynchronous=False,
+        load_profile=True,
+        interactive_session=0,
+        interactive=False,
+        run_elevated=False,
+        run_limited=False,
+        username=None,
+        password=None,
+        use_system_account=False,
+        working_dir=None,
+        show_ui_on_win_logon=False,
+        priority=ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path=None,
+        timeout_seconds=0,
+        stdout=OutputPipeBytes,
+        stderr=OutputPipeBytes,
+        stdin=None,
+        wow64=False,
+    ):
         """
         Runs a command over the PAExec/PSExec interface based on the options
         provided. At a minimum the executable argument is required and the
@@ -303,64 +293,62 @@ class Client(object):
                 process when async=True)
         """
         if run_elevated and run_limited:
-            raise PypsexecException("Both run_elevated and run_limited are "
-                                    "set, only 1 of these can be true")
+            raise PypsexecException("Both run_elevated and run_limited are set, only 1 of these can be true")
         if stdin is not None and (asynchronous or interactive):
-            raise PypsexecException("Cannot send stdin data on an interactive "
-                                    "or asynchronous process")
+            raise PypsexecException("Cannot send stdin data on an interactive or asynchronous process")
 
         log.debug("Making sure PAExec service is running")
         self._service.start()
 
-        smb_tree = TreeConnect(self.session,
-                               r"\\%s\IPC$" % self.connection.server_name)
+        smb_tree = TreeConnect(self.session, r"\\%s\IPC$" % self.connection.server_name)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
 
         settings = PAExecSettingsBuffer()
-        settings['processors'] = processors if processors else []
-        settings['asynchronous'] = asynchronous
-        settings['dont_load_profile'] = not load_profile
-        settings['interactive_session'] = interactive_session
-        settings['interactive'] = interactive
-        settings['run_elevated'] = run_elevated
-        settings['run_limited'] = run_limited
-        settings['username'] = self._encode_string(username)
-        settings['password'] = self._encode_string(password)
-        settings['use_system_account'] = use_system_account
-        settings['working_dir'] = self._encode_string(working_dir)
-        settings['show_ui_on_win_logon'] = show_ui_on_win_logon
-        settings['priority'] = priority
-        settings['executable'] = self._encode_string(executable)
-        settings['arguments'] = self._encode_string(arguments)
-        settings['remote_log_path'] = self._encode_string(remote_log_path)
-        settings['timeout_seconds'] = timeout_seconds
-        settings['disable_file_redirection'] = not wow64
+        settings["processors"] = processors if processors else []
+        settings["asynchronous"] = asynchronous
+        settings["dont_load_profile"] = not load_profile
+        settings["interactive_session"] = interactive_session
+        settings["interactive"] = interactive
+        settings["run_elevated"] = run_elevated
+        settings["run_limited"] = run_limited
+        settings["username"] = self._encode_string(username)
+        settings["password"] = self._encode_string(password)
+        settings["use_system_account"] = use_system_account
+        settings["working_dir"] = self._encode_string(working_dir)
+        settings["show_ui_on_win_logon"] = show_ui_on_win_logon
+        settings["priority"] = priority
+        settings["executable"] = self._encode_string(executable)
+        settings["arguments"] = self._encode_string(arguments)
+        settings["remote_log_path"] = self._encode_string(remote_log_path)
+        settings["timeout_seconds"] = timeout_seconds
+        settings["disable_file_redirection"] = not wow64
 
         input_data = PAExecSettingsMsg()
-        input_data['unique_id'] = self._unique_id
-        input_data['buffer'] = settings
+        input_data["unique_id"] = self._unique_id
+        input_data["buffer"] = settings
 
         # write the settings to the main PAExec pipe
-        pipe_access_mask = FilePipePrinterAccessMask.GENERIC_READ | \
-            FilePipePrinterAccessMask.GENERIC_WRITE | \
-            FilePipePrinterAccessMask.FILE_APPEND_DATA | \
-            FilePipePrinterAccessMask.READ_CONTROL | \
-            FilePipePrinterAccessMask.SYNCHRONIZE
+        pipe_access_mask = (
+            FilePipePrinterAccessMask.GENERIC_READ
+            | FilePipePrinterAccessMask.GENERIC_WRITE
+            | FilePipePrinterAccessMask.FILE_APPEND_DATA
+            | FilePipePrinterAccessMask.READ_CONTROL
+            | FilePipePrinterAccessMask.SYNCHRONIZE
+        )
         for i in range(0, 3):
             try:
-                main_pipe = open_pipe(smb_tree, self._exe_file,
-                                      pipe_access_mask)
+                main_pipe = open_pipe(smb_tree, self._exe_file, pipe_access_mask)
             except SMBResponseException as exc:
                 if exc.status != NtStatus.STATUS_OBJECT_NAME_NOT_FOUND:
                     raise exc
                 elif i == 2:
-                    raise PypsexecException("Failed to open main PAExec pipe "
-                                            "%s, no more attempts remaining"
-                                            % self._exe_file)
-                log.warning("Main pipe %s does not exist yet on attempt %d. "
-                            "Trying again in 5 seconds"
-                            % (self._exe_file, i + 1))
+                    raise PypsexecException(
+                        "Failed to open main PAExec pipe %s, no more attempts remaining" % self._exe_file
+                    )
+                log.warning(
+                    "Main pipe %s does not exist yet on attempt %d. Trying again in 5 seconds" % (self._exe_file, i + 1)
+                )
                 time.sleep(5)
             else:
                 break
@@ -378,16 +366,15 @@ class Client(object):
 
         # start the process now
         start_msg = PAExecMsg()
-        start_msg['msg_id'] = PAExecMsgId.MSGID_START_APP
-        start_msg['unique_id'] = self._unique_id
-        start_msg['buffer'] = PAExecStartBuffer()
+        start_msg["msg_id"] = PAExecMsgId.MSGID_START_APP
+        start_msg["unique_id"] = self._unique_id
+        start_msg["buffer"] = PAExecStartBuffer()
         start_buffer = PAExecStartBuffer()
-        start_buffer['process_id'] = self.pid
-        start_buffer['comp_name'] = self.current_host.encode('utf-16-le')
-        start_msg['buffer'] = start_buffer
+        start_buffer["process_id"] = self.pid
+        start_buffer["comp_name"] = self.current_host.encode("utf-16-le")
+        start_msg["buffer"] = start_buffer
 
-        log.info("Writing PAExecMsg with PAExecStartBuffer to start the "
-                 "remote process")
+        log.info("Writing PAExecMsg with PAExecStartBuffer to start the remote process")
         log.debug(str(start_msg))
         main_pipe.write(start_msg.pack(), 0)
 
@@ -413,12 +400,10 @@ class Client(object):
             # send any input if there was any
             try:
                 if stdin and isinstance(stdin, bytes):
-                    log.info("Sending stdin bytes over stdin pipe: %s"
-                             % self._stdin_pipe_name)
+                    log.info("Sending stdin bytes over stdin pipe: %s" % self._stdin_pipe_name)
                     stdin_pipe.write(stdin)
                 elif stdin:
-                    log.info("Sending stdin generator bytes over stdin pipe: "
-                             "%s" % self._stdin_pipe_name)
+                    log.info("Sending stdin generator bytes over stdin pipe: %s" % self._stdin_pipe_name)
                     for stdin_data in stdin():
                         stdin_pipe.write(stdin_data)
             except SMBResponseException as exc:
@@ -457,16 +442,16 @@ class Client(object):
         exe_result.check_resp()
         log.debug("Unpacking PAExecReturnBuffer from main PAExecMsg")
         rc = PAExecReturnBuffer()
-        rc.unpack(exe_result['buffer'].get_value())
+        rc.unpack(exe_result["buffer"].get_value())
         log.debug(str(rc))
 
-        return_code = rc['return_code'].get_value()
+        return_code = rc["return_code"].get_value()
         log.info("Process finished with exit code: %d" % return_code)
         log.debug("RC: %d" % return_code)
         return stdout_out, stderr_bytes, return_code
 
     def _encode_string(self, string):
-        return string.encode('utf-16-le') if string else None
+        return string.encode("utf-16-le") if string else None
 
     def _empty_queue(self, queue):
         data = b""
@@ -481,20 +466,20 @@ class Client(object):
     def _delete_file(self, tree, name):
         file_open = Open(tree, name)
         msgs = [
-            file_open.create(ImpersonationLevel.Impersonation,
-                             FilePipePrinterAccessMask.DELETE,
-                             FileAttributes.FILE_ATTRIBUTE_NORMAL,
-                             0,
-                             CreateDisposition.FILE_OPEN_IF,
-                             CreateOptions.FILE_NON_DIRECTORY_FILE |
-                             CreateOptions.FILE_DELETE_ON_CLOSE,
-                             send=False),
-            file_open.close(get_attributes=False, send=False)
+            file_open.create(
+                ImpersonationLevel.Impersonation,
+                FilePipePrinterAccessMask.DELETE,
+                FileAttributes.FILE_ATTRIBUTE_NORMAL,
+                0,
+                CreateDisposition.FILE_OPEN_IF,
+                CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_DELETE_ON_CLOSE,
+                send=False,
+            ),
+            file_open.close(get_attributes=False, send=False),
         ]
-        reqs = self.connection.send_compound([x[0] for x in msgs],
-                                             sid=self.session.session_id,
-                                             tid=tree.tree_connect_id,
-                                             related=True)
+        reqs = self.connection.send_compound(
+            [x[0] for x in msgs], sid=self.session.session_id, tid=tree.tree_connect_id, related=True
+        )
         # remove the responses from the SMB outstanding requests
         msgs[0][1](reqs[0])
         msgs[1][1](reqs[1])

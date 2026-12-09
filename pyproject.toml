@@ -37,10 +37,25 @@ dev = [
     "pytest",
     "pytest-cov",
     "pytest-mock",
+    "ruff >= 0.16.4",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = [
+    "*.md",
+]
+
+[tool.ruff.lint]
+select = [
+    "I",  # isort
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pypsexec"]
 
 [tool.pytest.ini_options]
 testpaths = "tests"
