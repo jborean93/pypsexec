@@ -5,6 +5,13 @@
 * Dropped old Python versions, new minimum is 3.11
 * Added support for Python 3.15
 * Updated the `PAExec` executable to `1.31`
+* Exposed `Client` and `ProcessPriority` directly from the `pypsexec` package, e.g. `from pypsexec import Client`
+* Added context manager support to `Client`, e.g. `with Client(...) as c:`
+    * The connection is opened on entry and closed on exit
+    * If `create_service()` was called and the service was not explicitly removed, `remove_service()` is called on exit
+* Added the `service_id` keyword argument to `Client` to control the remote service name `PAExec-<service_id>`
+* The default service name is now `PAExec-<random UUID>` instead of `PAExec-<pid>-<hostname>` so multiple clients in the same process do not conflict
+* Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
 
 ## 0.3.0 - 2021-10-22
 

@@ -3,7 +3,9 @@
 
 import os
 import time
+import uuid
 from queue import Queue
+from unittest import mock
 
 import pytest
 from smbprotocol.connection import (
@@ -35,13 +37,13 @@ from pypsexec.exceptions import (
 )
 from pypsexec.paexec import (
     ProcessPriority,
+    get_unique_id,
 )
 from pypsexec.pipe import (
     OutputPipe,
 )
 from pypsexec.scmr import (
     EnumServiceState,
-    Service,
     ServiceType,
 )
 
@@ -55,12 +57,158 @@ class TestClient:
         assert isinstance(client.pid, int)
         assert isinstance(client.current_host, str)
 
+    def test_default_service_id(self):
+        clients = [Client("server"), Client("server")]
+        assert clients[0].pid == clients[1].pid
+        assert clients[0].service_name != clients[1].service_name
+
+        for client in clients:
+            assert uuid.UUID(hex=client.service_id).version == 4
+            assert client.service_name == f"PAExec-{client.service_id}"
+            assert client._exe_file == f"{client.service_name}.exe"
+            assert client._service.name == client.service_name
+            assert client._stdout_pipe_name == f"PaExecOut{client.service_name}{client.pid}"
+            assert client._stderr_pipe_name == f"PaExecErr{client.service_name}{client.pid}"
+            assert client._stdin_pipe_name == f"PaExecIn{client.service_name}{client.pid}"
+            assert client._unique_id == get_unique_id(client.pid, client.service_name)
+
+    @pytest.mark.parametrize("service_id", ["build-42", "a", "A.b_C-1", "x" * 128])
+    def test_custom_service_id(self, service_id):
+        client = Client("server", service_id=service_id)
+        assert client.service_id == service_id
+        assert client.service_name == f"PAExec-{service_id}"
+        assert client._exe_file == f"PAExec-{service_id}.exe"
+        assert client._stdout_pipe_name == f"PaExecOutPAExec-{service_id}{client.pid}"
+
+    @pytest.mark.parametrize("service_id", ["", "x" * 129, "has space", "back\\slash", "fwd/slash", "colon:", "star*"])
+    def test_invalid_service_id(self, service_id):
+        with pytest.raises(ValueError, match="service_id must only contain"):
+            Client("server", service_id=service_id)
+
     def test_port_override(self):
         client = Client("server", "username", "password", port=123)
         assert client.server == "server"
         assert client.port == 123
         assert isinstance(client.pid, int)
         assert isinstance(client.current_host, str)
+
+    def _mock_lifecycle(self, monkeypatch, client, fail=None):
+        calls = []
+
+        def record(name):
+            def func(*args, **kwargs):
+                calls.append(name)
+                if name == fail:
+                    raise ValueError(f"{name} failure")
+
+            return func
+
+        monkeypatch.setattr(client, "connect", record("connect"))
+        monkeypatch.setattr(client, "disconnect", record("disconnect"))
+        monkeypatch.setattr(client._service, "delete", record("service_delete"))
+        monkeypatch.setattr(client, "_delete_file", record("delete_file"))
+        monkeypatch.setattr("pypsexec.client.TreeConnect", lambda *args, **kwargs: mock.MagicMock())
+        return calls
+
+    def test_context_manager(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client)
+
+        with client as actual:
+            assert actual is client
+            assert calls == ["connect"]
+
+        assert calls == ["connect", "disconnect"]
+
+    def test_context_manager_disconnects_on_error(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client)
+
+        with pytest.raises(ValueError, match="body failure"):
+            with client:
+                raise ValueError("body failure")
+
+        assert calls == ["connect", "disconnect"]
+
+    def test_context_manager_removes_created_service(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client)
+
+        with pytest.raises(ValueError, match="body failure"):
+            with client:
+                client._service_created = True
+                raise ValueError("body failure")
+
+        assert calls == ["connect", "service_delete", "delete_file", "disconnect"]
+        assert not client._service_created
+
+    def test_context_manager_explicit_remove_service(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client)
+
+        with client:
+            client._service_created = True
+            client.remove_service()
+
+        assert calls == ["connect", "service_delete", "delete_file", "disconnect"]
+
+    def test_context_manager_remove_service_failure(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client, fail="service_delete")
+
+        with pytest.raises(ValueError, match="service_delete failure") as exc:
+            with client:
+                client._service_created = True
+                raise RuntimeError("body failure")
+
+        assert calls == ["connect", "service_delete", "disconnect"]
+        assert isinstance(exc.value.__context__, RuntimeError)
+        assert str(exc.value.__context__) == "body failure"
+
+    def test_context_manager_connect_failure(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client, fail="connect")
+
+        with pytest.raises(ValueError, match="connect failure"):
+            with client:
+                pytest.fail("with body should not run")  # pragma: no cover
+
+        assert calls == ["connect", "disconnect"]
+
+    def test_context_manager_connect_and_disconnect_failure(self, monkeypatch):
+        client = Client("server", "username", "password")
+        calls = self._mock_lifecycle(monkeypatch, client, fail="connect")
+        monkeypatch.setattr(client, "disconnect", mock.MagicMock(side_effect=RuntimeError("disconnect failure")))
+
+        with pytest.raises(ValueError, match="connect failure"):
+            with client:
+                pytest.fail("with body should not run")  # pragma: no cover
+
+        assert calls == ["connect"]
+        client.disconnect.assert_called_once_with()
+
+    def test_disconnect_without_connect(self):
+        client = Client("server", "username", "password")
+        client.disconnect()
+        client.disconnect()
+
+    def test_disconnect_closes_connection_on_service_close_failure(self, monkeypatch):
+        client = Client("server", "username", "password")
+        monkeypatch.setattr(client.connection, "transport", mock.MagicMock())
+        connection_disconnect = mock.MagicMock()
+        monkeypatch.setattr(client._service, "close", mock.MagicMock(side_effect=ValueError("close failure")))
+        monkeypatch.setattr(client.connection, "disconnect", connection_disconnect)
+
+        with pytest.raises(ValueError, match="close failure"):
+            client.disconnect()
+
+        connection_disconnect.assert_called_once_with(close=False)
+
+    def test_client_exported(self):
+        import pypsexec
+
+        assert pypsexec.Client is Client
+        assert pypsexec.ProcessPriority is ProcessPriority
 
     def test_empty_blank_queue(self):
         client = Client("server", "username", "password")
@@ -326,8 +474,62 @@ class TestClientFunctional:
 
         assert int(actual[0].rstrip(b"\r\n")) == expected
 
+    def test_consecutive_clients(self, client):
+        # Each client gets a new random id so a following client doesn't try
+        # to reuse a service name that Windows may still be deleting.
+        for expected_output in (b"first", b"second"):
+            new_client = Client(
+                client.server,
+                username=os.environ.get("PYPSEXEC_USERNAME", None),
+                password=os.environ.get("PYPSEXEC_PASSWORD", None),
+            )
+            with new_client as c:
+                c.create_service()
+                actual = c.run_executable(
+                    "powershell.exe",
+                    arguments="-",
+                    stdin=b"Write-Host " + expected_output + b"\r\n[Console]::Error.WriteLine('error')\r\nexit 7\r\n",
+                )
+                assert actual[0].strip() == expected_output
+                assert actual[1].strip() == b"error"
+                assert actual[2] == 7
+
+    def test_context_manager_lifecycle(self, client):
+        new_client = self._get_new_generic_client(client, service_id="context-1")
+
+        with new_client as c:
+            c.create_service()
+            actual = c.run_executable("whoami.exe")
+            assert len(actual[0]) > 0
+            assert actual[2] == 0
+
+            services, files = self._get_paexec_names(client)
+            assert new_client.service_name in services
+            assert new_client._exe_file in files
+
+        services, files = self._get_paexec_names(client)
+        assert new_client.service_name not in services
+        assert new_client._exe_file not in files
+
+    def test_context_manager_lifecycle_with_exception(self, client):
+        new_client = self._get_new_generic_client(client, service_id="context-2")
+
+        with pytest.raises(ValueError, match="body failure"):
+            with new_client as c:
+                c.create_service()
+
+                services, files = self._get_paexec_names(client)
+                assert new_client.service_name in services
+                assert new_client._exe_file in files
+
+                raise ValueError("body failure")
+
+        services, files = self._get_paexec_names(client)
+        assert new_client.service_name not in services
+        assert new_client._exe_file not in files
+
     def test_cleanup_with_older_processes(self, client):
-        # create a new service with different pid and service name
+        # create a new service with a different service id
         new_client = self._get_new_generic_client(client)
         new_client.connect()
         new_client.create_service()
@@ -407,13 +609,17 @@ class TestClientFunctional:
 
         return client, paexec_services, paexec_files
 
-    def _get_new_generic_client(self, client):
+    def _get_paexec_names(self, client):
+        # Uses a separate client as _get_paexec_files_and_services disconnects
+        # the client passed in, the shared fixture client must stay connected.
+        check_client = self._get_new_generic_client(client, service_id="check")
+        check_client, services, files = self._get_paexec_files_and_services(check_client)
+        check_client.disconnect()
+
+        file_names = [f["file_name"].get_value().decode("utf-16-le") for f in files]
+        return services, file_names
+
+    def _get_new_generic_client(self, client, service_id="other-host"):
         username = os.environ.get("PYPSEXEC_USERNAME", None)
         password = os.environ.get("PYPSEXEC_PASSWORD", None)
-        new_client = Client(client.server, username, password)
-        new_client.pid = 1234
-        new_client.current_host = "other-host"
-        new_client.service_name = "PAExec-%d-%s" % (new_client.pid, new_client.current_host)
-        new_client._exe_file = "%s.exe" % new_client.service_name
-        new_client._service = Service(new_client.service_name, new_client.session)
-        return new_client
+        return Client(client.server, username, password, service_id=service_id)

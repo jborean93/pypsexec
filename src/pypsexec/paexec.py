@@ -418,8 +418,11 @@ class PAExecStartBuffer:
     remote process will match the settings based on the unique_id passed in and
     start the process based on those settings.
 
-    The comp_name is the local hostname and should match the host used in the
-    service name. It is encoded as UTF-16-LE when packed.
+    The process_id and comp_name are used by the remote service to name the
+    stdout, stderr, and stdin pipes as PAExec{Out,Err,In}<comp_name><pid>.
+    PAExec does not use them for anything else so they do not need to be the
+    real pid and hostname, just unique for each client. The comp_name is
+    encoded as UTF-16-LE when packed.
     """
 
     process_id: int
