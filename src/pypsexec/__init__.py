@@ -5,10 +5,10 @@ import logging
 from logging import NullHandler
 
 from ._paexec import ProcessPriority
-from ._pipe import _Capture
+from ._pipe import Capture
 from .client import Client
 
-CAPTURE = _Capture.CAPTURE
+CAPTURE = Capture.CAPTURE
 """Capture the stdout/stderr output and return it as bytes from Client.run_executable."""
 
 logger = logging.getLogger(__name__)

@@ -382,7 +382,7 @@ class _PDU:
         raise NotImplementedError()  # pragma: no cover
 
     @classmethod
-    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+    def _unpack_body(cls, _body: memoryview, _pfx_flags: PFlags, _auth_verifier: bytes, /) -> dict[str, t.Any]:
         """Returns the subclass specific field values as kwargs."""
         raise NotImplementedError()  # pragma: no cover
 

@@ -1,11 +1,15 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
+import collections.abc as c
 import dataclasses
 import enum
 import logging
 import struct
 import threading
+import typing as t
 import warnings
 
 from smbprotocol.connection import (
@@ -27,6 +31,9 @@ from smbprotocol.open import (
     ImpersonationLevel,
     Open,
 )
+from smbprotocol.tree import (
+    TreeConnect,
+)
 
 from pypsexec.pipe import (
     OutputPipe,
@@ -39,7 +46,17 @@ class TheadCloseTimeoutWarning(Warning):
     pass
 
 
-def open_pipe(tree, name, access_mask, fsctl_wait=False):
+class BinaryWriter(t.Protocol):
+    """An object with a write(bytes) method, like io.BytesIO, that pipe output can be written to.
+
+    If the object also has a flush() method it is called once all the output has been written. It is not called if
+    reading the pipe or writing to the object failed. flush() is optional so it is not part of the protocol.
+    """
+
+    def write(self, data: bytes, /) -> object: ...
+
+
+def open_pipe(tree: TreeConnect, name: str, access_mask: int, fsctl_wait: bool = False) -> Open:
     """
     Opened the requested pipe with the access mask specified. Will attempt
     to connect 3 times before failing in case the pipe's don't exist at the
@@ -113,7 +130,7 @@ class FSCTLPipeWait:
 
 
 class InputPipe:
-    def __init__(self, tree, name):
+    def __init__(self, tree: TreeConnect, name: str) -> None:
         """
         Thin wrapper around an input Named Pipe. This isn't run in a thread
         and any data sent to write is written to the Named Pipe.
@@ -139,16 +156,16 @@ class InputPipe:
             fsctl_wait=True,
         )
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
         log.info("Sending bytes to Input Named Pipe: %s" % self.name)
         self.pipe.write(data, 0)
 
-    def close(self):
+    def close(self) -> None:
         log.info("Closing Input Named Pipe: %s" % self.name)
         self.pipe.close(get_attributes=False)
 
 
-class _Capture(enum.Enum):
+class Capture(enum.Enum):
     CAPTURE = "capture"
 
     def __repr__(self) -> str:
@@ -163,8 +180,15 @@ _PIPE_CLOSE_ERRORS = (
 )
 
 
-class _OutputPipeReader(threading.Thread):
-    def __init__(self, tree, name, target, lock, first_sent):
+class OutputPipeReader(threading.Thread):
+    def __init__(
+        self,
+        tree: TreeConnect,
+        name: str,
+        target: BinaryWriter | OutputPipe | None,
+        lock: threading.Lock,
+        first_sent: threading.Event,
+    ) -> None:
         """
         Reads the output from a Named Pipe in a separate thread until the pipe
         is closed by the remote end. Each chunk read is written to target.
@@ -186,7 +210,7 @@ class _OutputPipeReader(threading.Thread):
         super().__init__(daemon=True)
         log.info("Initialising Output Named Pipe with the name: %s" % name)
         self.name = name
-        self.exception = None
+        self.exception: BaseException | None = None
         self._connection = tree.session.connection
         self._sid = tree.session.session_id
         self._tid = tree.tree_connect_id
@@ -204,7 +228,7 @@ class _OutputPipeReader(threading.Thread):
             fsctl_wait=True,
         )
 
-    def run(self):
+    def run(self) -> None:
         # read from the pipe and close it at the end
         try:
             log.debug("Starting thread of Output Named Pipe: %s" % self.name)
@@ -224,8 +248,8 @@ class _OutputPipeReader(threading.Thread):
                     # otherwise the error is serious so throw it
                     if exc.status in _PIPE_CLOSE_ERRORS:
                         log.debug(
-                            "%s received for Output Named Pipe: %s, "
-                            "ending thread" % (str(exc.header["status"]), self.name)
+                            "%s received for Output Named Pipe: %s, ending thread"
+                            % (str(exc.header["status"]), self.name)
                         )
                         break
                     raise
@@ -248,7 +272,7 @@ class _OutputPipeReader(threading.Thread):
                     self.exception = exc
         log.debug("Output Named Pipe %s thread finished" % self.name)
 
-    def _write(self, output):
+    def _write(self, output: bytes) -> None:
         target = self._output_target
         if target is None:
             return
@@ -266,13 +290,13 @@ class _OutputPipeReader(threading.Thread):
             self._output_target = None
             log.debug("Failed to write output of Named Pipe %s to target", self.name, exc_info=True)
 
-    def _flush(self):
-        flush = getattr(self._output_target, "flush", None)
+    def _flush(self) -> None:
+        flush: c.Callable[[], object] | None = getattr(self._output_target, "flush", None)
         if flush is not None:
             with self._output_lock:
                 flush()
 
-    def close(self):
+    def close(self) -> None:
         log.info("Closing Output Named Pipe: %s" % self.name)
         self.join(timeout=5)
         if self.is_alive():

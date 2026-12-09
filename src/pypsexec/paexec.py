@@ -5,6 +5,8 @@
 # ProcessPriority and will be removed in a future version. Use
 # pypsexec.ProcessPriority instead.
 
+from __future__ import annotations
+
 import typing as t
 import warnings
 

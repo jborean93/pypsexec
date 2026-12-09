@@ -1,6 +1,8 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
 import dataclasses
 import pkgutil
 import struct
@@ -145,7 +147,7 @@ FILE_INFO = (
 EPOCH = datetime.fromtimestamp(0, tz=UTC)
 
 
-def _settings_buffer():
+def _settings_buffer() -> PAExecSettingsBuffer:
     return PAExecSettingsBuffer(
         processors=(1, 2),
         interactive=True,
@@ -166,7 +168,7 @@ def _settings_buffer():
     )
 
 
-def _assert_settings_buffer(actual):
+def _assert_settings_buffer(actual: PAExecSettingsBuffer) -> None:
     assert actual == _settings_buffer()
     assert actual.version == 1
     assert actual.processors == (1, 2)
@@ -204,15 +206,15 @@ def _assert_settings_buffer(actual):
     assert actual.timeout_seconds == 0
 
 
-def test_paexec_out_stream():
+def test_paexec_out_stream() -> None:
     actual = b""
-    for data, offset in paexec_out_stream(4096):
+    for data, _ in paexec_out_stream(4096):
         actual += data
 
     assert actual == pkgutil.get_data("pypsexec", "paexec.exe")
 
 
-def test_get_unique_id():
+def test_get_unique_id() -> None:
     comp_name = "ABCDEF"
     pid = 1234
     expected = 4326547
@@ -220,7 +222,7 @@ def test_get_unique_id():
     assert actual == expected
 
 
-def test_get_unique_id_short_hostname():
+def test_get_unique_id_short_hostname() -> None:
     comp_name = "A"
     pid = 1234
     expected = 1171
@@ -229,14 +231,14 @@ def test_get_unique_id_short_hostname():
 
 
 class TestPAExecMsg:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = PAExecMsg(msg_id=PAExecMsgId.MSGID_OK, unique_id=1234, buffer=b"\x01\x02\x03\x04")
         expected = b"\x04\x00\xd2\x04\x00\x00\x04\x00\x00\x00\x01\x02\x03\x04"
         actual = message.pack()
         assert len(actual) == 14
         assert actual == expected
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         data = b"\x04\x00\xd2\x04\x00\x00\x04\x00\x00\x00\x01\x02\x03\x04"
         actual = PAExecMsg.unpack(data)
         assert actual.msg_id == PAExecMsgId.MSGID_OK
@@ -245,7 +247,7 @@ class TestPAExecMsg:
         assert actual.buffer == b"\x01\x02\x03\x04"
         actual.check_resp()
 
-    def test_parse_message_fail_response(self):
+    def test_parse_message_fail_response(self) -> None:
         data = b"\x06\x00\xd2\x04\x00\x00\x08\x00\x00\x00\x04\x00\x00\x00\x68\x00\x69\x00"
         actual = PAExecMsg.unpack(data)
         with pytest.raises(PAExecException) as exc:
@@ -254,14 +256,14 @@ class TestPAExecMsg:
         assert exc.value.msg_id == PAExecMsgId.MSGID_FAILED
         assert exc.value.buffer == b"\x04\x00\x00\x00\x68\x00\x69\x00"
 
-    def test_is_frozen(self):
+    def test_is_frozen(self) -> None:
         message = PAExecMsg(msg_id=PAExecMsgId.MSGID_OK, unique_id=1)
         with pytest.raises(dataclasses.FrozenInstanceError):
-            message.unique_id = 2
+            message.unique_id = 2  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class TestPAExecSettingsMsg:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = PAExecSettingsMsg(
             msg_id=PAExecMsgId.MSGID_SETTINGS,
             xor_val=0x04030201,
@@ -272,45 +274,45 @@ class TestPAExecSettingsMsg:
         assert len(actual) == 285
         assert actual == SETTINGS_MSG
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         actual = PAExecSettingsMsg.unpack(SETTINGS_MSG)
         assert actual.msg_id == PAExecMsgId.MSGID_SETTINGS
         assert actual.xor_val == 67305985
         assert actual.unique_id == 1
         _assert_settings_buffer(actual.buffer)
 
-    def test_buffer_length_is_payload_size(self):
+    def test_buffer_length_is_payload_size(self) -> None:
         # PAExec's RemMsg::GetDataToSend sends the payload size after the unique id
         data = _xor_data(0x04030201, SETTINGS_MSG[6:])
         assert struct.unpack("<II", data[:8]) == (1, len(SETTINGS_BUFFER))
         assert data[8:] == SETTINGS_BUFFER
 
-    def test_random_xor_val(self):
+    def test_random_xor_val(self) -> None:
         message = PAExecSettingsMsg(unique_id=1, buffer=PAExecSettingsBuffer())
         assert message.msg_id == PAExecMsgId.MSGID_SETTINGS
         assert PAExecSettingsMsg.unpack(message.pack()) == message
 
-    def test_xor_val_wraps(self):
+    def test_xor_val_wraps(self) -> None:
         message = PAExecSettingsMsg(unique_id=1, xor_val=0xFFFFFFFF, buffer=_settings_buffer())
         assert PAExecSettingsMsg.unpack(message.pack()) == message
 
-    def test_password_not_in_repr(self):
+    def test_password_not_in_repr(self) -> None:
         message = PAExecSettingsMsg(unique_id=1, buffer=PAExecSettingsBuffer(password="secret"))
         assert "secret" not in repr(message)
 
 
 class TestPAExecSettingsBuffer:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         actual = _settings_buffer().pack()
         assert len(actual) == 271
         assert actual == SETTINGS_BUFFER
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         _assert_settings_buffer(PAExecSettingsBuffer.unpack(SETTINGS_BUFFER))
 
 
 class TestPAExecFileInfo:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = PAExecFileInfo(
             filename="file",
             file_last_write=datetime(1970, 1, 1),
@@ -322,7 +324,7 @@ class TestPAExecFileInfo:
         assert len(actual) == 29
         assert actual == FILE_INFO
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         actual = PAExecFileInfo.unpack(FILE_INFO)
         assert actual.filename == "file"
         assert actual.file_last_write == EPOCH
@@ -330,21 +332,21 @@ class TestPAExecFileInfo:
         assert actual.file_version_ms == 10
         assert actual.copy_file
 
-    def test_parse_max_filetime(self):
+    def test_parse_max_filetime(self) -> None:
         data = b"\x00\x00\x00\x00" + b"\xff" * 8 + b"\x00" * 9
         actual = PAExecFileInfo.unpack(data)
         assert actual.file_last_write == datetime.max
 
 
 class TestPAExecStartBuffer:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = PAExecStartBuffer(process_id=1234, comp_name="comp")
         expected = b"\xd2\x04\x00\x00\x04\x00\x00\x00\x63\x00\x6f\x00\x6d\x00\x70\x00"
         actual = message.pack()
         assert len(actual) == 16
         assert actual == expected
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         data = b"\xd2\x04\x00\x00\x04\x00\x00\x00\x63\x00\x6f\x00\x6d\x00\x70\x00"
         actual = PAExecStartBuffer.unpack(data)
         assert actual.process_id == 1234
@@ -352,19 +354,19 @@ class TestPAExecStartBuffer:
 
 
 class TestPAExecReturnBuffer:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = PAExecReturnBuffer(return_code=10)
         expected = b"\x0a\x00\x00\x00"
         actual = message.pack()
         assert len(actual) == 4
         assert actual == expected
 
-    def test_parse_message(self):
+    def test_parse_message(self) -> None:
         actual = PAExecReturnBuffer.unpack(b"\x0a\x00\x00\x00")
         assert actual.return_code == 10
 
 
-def test_deprecated_paexec_module_process_priority():
+def test_deprecated_paexec_module_process_priority() -> None:
     import pypsexec
     import pypsexec.paexec
 
@@ -374,14 +376,14 @@ def test_deprecated_paexec_module_process_priority():
     assert actual is pypsexec.ProcessPriority
 
 
-def test_deprecated_paexec_module_from_import():
+def test_deprecated_paexec_module_from_import() -> None:
     with pytest.warns(DeprecationWarning, match="use pypsexec.ProcessPriority instead"):
         from pypsexec.paexec import ProcessPriority as actual
 
     assert actual is ProcessPriority
 
 
-def test_deprecated_paexec_module_unknown_attribute():
+def test_deprecated_paexec_module_unknown_attribute() -> None:
     import pypsexec.paexec
 
     with pytest.raises(AttributeError, match="has no attribute 'PAExecMsg'"):

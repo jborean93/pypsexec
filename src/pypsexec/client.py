@@ -1,6 +1,9 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
+import collections.abc as c
 import io
 import logging
 import os
@@ -8,9 +11,10 @@ import re
 import socket
 import threading
 import time
+import typing as t
 import uuid
 import warnings
-from queue import Empty
+from queue import Empty, Queue
 
 from smbprotocol.connection import (
     Connection,
@@ -49,9 +53,10 @@ from pypsexec._paexec import (
     paexec_out_stream,
 )
 from pypsexec._pipe import (
+    BinaryWriter,
+    Capture,
     InputPipe,
-    _Capture,
-    _OutputPipeReader,
+    OutputPipeReader,
     open_pipe,
 )
 from pypsexec._scmr import (
@@ -73,9 +78,27 @@ log = logging.getLogger(__name__)
 # well below the 256 character limit for service and pipe names.
 _SERVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
+_OutputTarget: t.TypeAlias = Capture | BinaryWriter | type[OutputPipe] | None
+"""The stdout/stderr values accepted by Client.run_executable."""
+
+_NoCapture: t.TypeAlias = BinaryWriter | None
+"""The stdout/stderr values that make Client.run_executable return None for that output."""
+
+_NoOutputTarget: t.TypeAlias = Capture | type[OutputPipe] | None
+"""The stdout/stderr values accepted by Client.run_executable for an asynchronous or interactive process."""
+
 
 class Client:
-    def __init__(self, server, username=None, password=None, port=445, encrypt=True, *, service_id=None):
+    def __init__(
+        self,
+        server: str,
+        username: str | None = None,
+        password: str | None = None,
+        port: int = 445,
+        encrypt: bool = True,
+        *,
+        service_id: str | None = None,
+    ) -> None:
         """
         The main client used to run processes on a remote Windows host.
 
@@ -96,7 +119,7 @@ class Client:
         elif not _SERVICE_ID_PATTERN.match(service_id):
             raise ValueError(
                 "service_id must only contain the characters A-Z, a-z, 0-9, '.', '_', '-' and be between 1 and 128 "
-                f"characters long, got: {service_id!r}"
+                + f"characters long, got: {service_id!r}"
             )
 
         self.server = server
@@ -124,7 +147,7 @@ class Client:
         self._service = Service(self.service_name, self.session)
         self._service_created = False
 
-    def __enter__(self):
+    def __enter__(self) -> t.Self:
         try:
             self.connect()
         except BaseException:
@@ -139,7 +162,7 @@ class Client:
 
         return self
 
-    def __exit__(self, *args, **kwargs):
+    def __exit__(self, *args: object) -> None:
         # Any failure here is raised with the exception from the with block
         # (if any) set as its __context__ so the full chain is shown.
         try:
@@ -148,7 +171,7 @@ class Client:
         finally:
             self.disconnect()
 
-    def connect(self, timeout=60):
+    def connect(self, timeout: int = 60) -> None:
         log.info("Setting up SMB Connection to %s:%d" % (self.server, self.port))
         self.connection.connect(timeout=timeout)
         log.info("Authenticating SMB Session")
@@ -156,7 +179,7 @@ class Client:
         log.info("Opening handle to SCMR and PAExec service")
         self._service.open()
 
-    def disconnect(self):
+    def disconnect(self) -> None:
         log.info("Closing handle of PAExec service and SCMR")
         try:
             self._service.close()
@@ -167,7 +190,7 @@ class Client:
                 log.info("Closing SMB Connection")
                 self.connection.disconnect(close=False)
 
-    def create_service(self):
+    def create_service(self) -> None:
         # check if the service exists and delete it
         log.debug("Ensuring service is deleted before starting")
         self._service.delete()
@@ -190,7 +213,8 @@ class Client:
         # context manager knows to remove it even if a later step fails.
         self._service_created = True
         log.info("Creating PAExec executable at %s\\%s" % (smb_tree.share_name, self._exe_file))
-        for data, o in paexec_out_stream(self.connection.max_write_size):
+        # max_write_size is set by connect(), which _service.delete() above already required.
+        for data, o in paexec_out_stream(t.cast(int, self.connection.max_write_size)):
             paexec_file.write(data, o)
         log.debug("Closing open to PAExec file")
         paexec_file.close(False)
@@ -202,7 +226,7 @@ class Client:
         log.info("Creating PAExec service %s" % self.service_name)
         self._service.create(service_path)
 
-    def remove_service(self):
+    def remove_service(self) -> None:
         """
         Removes the PAExec service and executable that was created as part of
         the create_service function. This does not remove any older executables
@@ -224,7 +248,7 @@ class Client:
         log.info("Disconnecting from SMB Tree %s" % smb_tree.share_name)
         smb_tree.disconnect()
 
-    def cleanup(self):
+    def cleanup(self) -> None:
         """
         Cleans up any old services or payloads that may have been left behind
         on a previous failure. This will search C:\\Windows for any files
@@ -234,9 +258,9 @@ class Client:
         Before calling this function, the connect() function must have already
         been called.
         """
-        scmr = self._service._scmr
+        scmr, scmr_handle = self._service._get_scmr()
         services = scmr.enum_services_status_w(
-            self._service._scmr_handle, ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL
+            scmr_handle, ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL
         )
         for service in services:
             if service["service_name"].lower().startswith("paexec"):
@@ -248,63 +272,277 @@ class Client:
         smb_tree.connect()
 
         share = Open(smb_tree, "")
-        query_msgs = [
-            share.create(
-                ImpersonationLevel.Impersonation,
-                DirectoryAccessMask.FILE_READ_ATTRIBUTES
-                | DirectoryAccessMask.SYNCHRONIZE
-                | DirectoryAccessMask.FILE_LIST_DIRECTORY,
-                FileAttributes.FILE_ATTRIBUTE_DIRECTORY,
-                ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE | ShareAccess.FILE_SHARE_DELETE,
-                CreateDisposition.FILE_OPEN,
-                CreateOptions.FILE_DIRECTORY_FILE,
-                send=False,
-            ),
-            share.query_directory("PAExec-*.exe", FileInformationClass.FILE_NAMES_INFORMATION, send=False),
-            share.close(False, send=False),
-        ]
-        query_reqs = self.connection.send_compound(
-            [x[0] for x in query_msgs], self.session.session_id, smb_tree.tree_connect_id, related=True
+        create_msg, create_recv = share.create(
+            ImpersonationLevel.Impersonation,
+            DirectoryAccessMask.FILE_READ_ATTRIBUTES
+            | DirectoryAccessMask.SYNCHRONIZE
+            | DirectoryAccessMask.FILE_LIST_DIRECTORY,
+            FileAttributes.FILE_ATTRIBUTE_DIRECTORY,
+            ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE | ShareAccess.FILE_SHARE_DELETE,
+            CreateDisposition.FILE_OPEN,
+            CreateOptions.FILE_DIRECTORY_FILE,
+            send=False,
+        )
+        query_msg, query_recv = share.query_directory(
+            "PAExec-*.exe", FileInformationClass.FILE_NAMES_INFORMATION, send=False
+        )
+        close_msg, close_recv = share.close(False, send=False)
+        create_req, query_req, close_req = self.connection.send_compound(
+            [create_msg, query_msg, close_msg], self.session.session_id, smb_tree.tree_connect_id, related=True
         )
         # receive response for open and close
-        query_msgs[0][1](query_reqs[0])
-        query_msgs[2][1](query_reqs[2])
+        create_recv(create_req)
+        close_recv(close_req)
         try:
             # receive the response for query_directory
-            files = query_msgs[1][1](query_reqs[1])
+            files = query_recv(query_req)
         except SMBResponseException as exc:
             if exc.status != NtStatus.STATUS_NO_SUCH_FILE:
                 raise exc
             files = []
 
         for file in files:
-            file_name = file["file_name"].get_value().decode("utf-16-le")
-            self._delete_file(smb_tree, file_name)
+            self._delete_file(smb_tree, file["file_name"].get_value().decode("utf-16-le"))
 
+    # The overloads narrow the stdout/stderr return values, they are None for an asynchronous or interactive
+    # process or when that output is not captured. The narrowed overloads are keyword only after processors, a
+    # required Literal cannot follow parameters with defaults, and are mutually exclusive so their order does not
+    # change which is used. The default call is first as editors show the first overload while it is written.
+    # test_run_executable_overloads_have_all_params checks each overload has every parameter.
+    @t.overload
     def run_executable(
         self,
-        executable,
-        arguments=None,
-        processors=None,
-        asynchronous=False,
-        load_profile=True,
-        interactive_session=0,
-        interactive=False,
-        run_elevated=False,
-        run_limited=False,
-        username=None,
-        password=None,
-        use_system_account=False,
-        working_dir=None,
-        show_ui_on_win_logon=False,
-        priority=ProcessPriority.NORMAL_PRIORITY_CLASS,
-        remote_log_path=None,
-        timeout_seconds=0,
-        stdout=_Capture.CAPTURE,
-        stderr=_Capture.CAPTURE,
-        stdin=None,
-        wow64=False,
-    ):
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: t.Literal[False] = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[False] = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
+        stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[bytes, bytes, int]: ...
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: t.Literal[False] = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[False] = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
+        stderr: _NoCapture,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[bytes, None, int]: ...
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: t.Literal[False] = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[False] = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _NoCapture,
+        stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[None, bytes, int]: ...
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: t.Literal[False] = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[False] = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _NoCapture,
+        stderr: _NoCapture,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[None, None, int]: ...
+    # No output is written and stdin cannot be sent for an asynchronous or interactive process.
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: t.Literal[True],
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: bool = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _NoOutputTarget = Capture.CAPTURE,
+        stderr: _NoOutputTarget = Capture.CAPTURE,
+        stdin: None = None,
+        wow64: bool = False,
+    ) -> tuple[None, None, int]: ...
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        *,
+        asynchronous: bool = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[True],
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _NoOutputTarget = Capture.CAPTURE,
+        stderr: _NoOutputTarget = Capture.CAPTURE,
+        stdin: None = None,
+        wow64: bool = False,
+    ) -> tuple[None, None, int]: ...
+    # The fallbacks for calls the overloads above cannot narrow, like positional arguments past processors, the
+    # deprecated OutputPipe classes, or a bool variable for asynchronous/interactive. A bool may be True so that one
+    # only accepts what an asynchronous or interactive process does.
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        asynchronous: t.Literal[False] = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: t.Literal[False] = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _OutputTarget = Capture.CAPTURE,
+        stderr: _OutputTarget = Capture.CAPTURE,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[bytes | None, bytes | None, int]: ...
+    @t.overload
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        asynchronous: bool = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: bool = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _NoOutputTarget = Capture.CAPTURE,
+        stderr: _NoOutputTarget = Capture.CAPTURE,
+        stdin: None = None,
+        wow64: bool = False,
+    ) -> tuple[bytes | None, bytes | None, int]: ...
+    def run_executable(
+        self,
+        executable: str,
+        arguments: str | None = None,
+        processors: c.Iterable[int] | None = None,
+        asynchronous: bool = False,
+        load_profile: bool = True,
+        interactive_session: int = 0,
+        interactive: bool = False,
+        run_elevated: bool = False,
+        run_limited: bool = False,
+        username: str | None = None,
+        password: str | None = None,
+        use_system_account: bool = False,
+        working_dir: str | None = None,
+        show_ui_on_win_logon: bool = False,
+        priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS,
+        remote_log_path: str | None = None,
+        timeout_seconds: int = 0,
+        stdout: _OutputTarget = Capture.CAPTURE,
+        stderr: _OutputTarget = Capture.CAPTURE,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        wow64: bool = False,
+    ) -> tuple[bytes | None, bytes | None, int]:
         """
         Runs a command over the PAExec/PSExec interface based on the options
         provided. At a minimum the executable argument is required and the
@@ -359,8 +597,9 @@ class Client:
             to discard the output or to an object with a write(bytes) method,
             like io.BytesIO or a file opened in binary mode, to write the
             output to as it is received. The object is written to from a
-            background thread and is not closed. Passing a pipe.OutputPipe
-            subclass is deprecated.
+            background thread and is not closed. An object cannot be used
+            when asynchronous or interactive is set as there is no output.
+            Passing a pipe.OutputPipe subclass is deprecated.
         :param stderr: Controls how the stderr output is handled, see stdout.
             The same object can be used for both stdout and stderr.
         :param stdin: Either a byte string of generator that yields multiple
@@ -380,6 +619,14 @@ class Client:
             raise PypsexecException("Cannot send stdin data on an interactive or asynchronous process")
         _validate_output_target("stdout", stdout)
         _validate_output_target("stderr", stderr)
+        if asynchronous or interactive:
+            for name, value in (("stdout", stdout), ("stderr", stderr)):
+                # The deprecated OutputPipe classes were always ignored here, keep accepting them.
+                if value is not None and value is not Capture.CAPTURE and not isinstance(value, type):
+                    raise PypsexecException(
+                        f"Cannot write {name} to an object on an interactive or asynchronous process, the output is "
+                        + "not available"
+                    )
 
         log.debug("Making sure PAExec service is running")
         self._service.start()
@@ -418,22 +665,24 @@ class Client:
             | FilePipePrinterAccessMask.READ_CONTROL
             | FilePipePrinterAccessMask.SYNCHRONIZE
         )
-        for i in range(0, 3):
+        attempt = 0
+        while True:
+            attempt += 1
             try:
                 main_pipe = open_pipe(smb_tree, self._exe_file, pipe_access_mask)
+                break
             except SMBResponseException as exc:
                 if exc.status != NtStatus.STATUS_OBJECT_NAME_NOT_FOUND:
                     raise exc
-                elif i == 2:
+                elif attempt == 3:
                     raise PypsexecException(
                         "Failed to open main PAExec pipe %s, no more attempts remaining" % self._exe_file
                     )
                 log.warning(
-                    "Main pipe %s does not exist yet on attempt %d. Trying again in 5 seconds" % (self._exe_file, i + 1)
+                    "Main pipe %s does not exist yet on attempt %d. Trying again in 5 seconds"
+                    % (self._exe_file, attempt)
                 )
                 time.sleep(5)
-            else:
-                break
 
         log.info("Writing PAExecSettingsMsg to the main PAExec pipe")
         log.info(str(input_data))
@@ -457,6 +706,9 @@ class Client:
         log.debug(str(start_msg))
         main_pipe.write(start_msg.pack(), 0)
 
+        std_pipes: tuple[OutputPipeReader, OutputPipeReader, InputPipe] | None = None
+        stdout_target: BinaryWriter | OutputPipe | None = None
+        stderr_target: BinaryWriter | OutputPipe | None = None
         if not interactive and not asynchronous:
             # create a pipe for stdout, stderr, and stdin and run in a separate
             # thread
@@ -469,11 +721,12 @@ class Client:
             stdout_sent = threading.Event()
             stderr_sent = threading.Event()
 
-            stdout_pipe = _OutputPipeReader(smb_tree, self._stdout_pipe_name, stdout_target, stdout_lock, stdout_sent)
+            stdout_pipe = OutputPipeReader(smb_tree, self._stdout_pipe_name, stdout_target, stdout_lock, stdout_sent)
             stdout_pipe.start()
-            stderr_pipe = _OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
+            stderr_pipe = OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
             stderr_pipe.start()
             stdin_pipe = InputPipe(smb_tree, self._stdin_pipe_name)
+            std_pipes = (stdout_pipe, stderr_pipe, stdin_pipe)
 
             # wait until the stdout and stderr pipes have sent their first
             # response
@@ -503,7 +756,8 @@ class Client:
         exe_result_raw = main_pipe.read(0, 1024)
         log.info("Results read of PAExec process")
 
-        if not interactive and not asynchronous:
+        if std_pipes is not None:
+            stdout_pipe, stderr_pipe, stdin_pipe = std_pipes
             log.info("Closing PAExec std* pipes")
             stdout_pipe.close()
             stderr_pipe.close()
@@ -539,7 +793,7 @@ class Client:
         log.debug("RC: %d" % return_code)
         return stdout_out, stderr_out, return_code
 
-    def _empty_queue(self, queue):
+    def _empty_queue(self, queue: Queue[bytes]) -> bytes:
         data = b""
         while True:
             try:
@@ -549,36 +803,34 @@ class Client:
 
         return data
 
-    def _delete_file(self, tree, name):
+    def _delete_file(self, tree: TreeConnect, name: str) -> None:
         file_open = Open(tree, name)
-        msgs = [
-            file_open.create(
-                ImpersonationLevel.Impersonation,
-                FilePipePrinterAccessMask.DELETE,
-                FileAttributes.FILE_ATTRIBUTE_NORMAL,
-                0,
-                CreateDisposition.FILE_OPEN_IF,
-                CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_DELETE_ON_CLOSE,
-                send=False,
-            ),
-            file_open.close(get_attributes=False, send=False),
-        ]
-        reqs = self.connection.send_compound(
-            [x[0] for x in msgs], sid=self.session.session_id, tid=tree.tree_connect_id, related=True
+        create_msg, create_recv = file_open.create(
+            ImpersonationLevel.Impersonation,
+            FilePipePrinterAccessMask.DELETE,
+            FileAttributes.FILE_ATTRIBUTE_NORMAL,
+            0,
+            CreateDisposition.FILE_OPEN_IF,
+            CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_DELETE_ON_CLOSE,
+            send=False,
+        )
+        close_msg, close_recv = file_open.close(get_attributes=False, send=False)
+        create_req, close_req = self.connection.send_compound(
+            [create_msg, close_msg], sid=self.session.session_id, tid=tree.tree_connect_id, related=True
         )
         # remove the responses from the SMB outstanding requests
-        msgs[0][1](reqs[0])
-        msgs[1][1](reqs[1])
+        create_recv(create_req)
+        close_recv(close_req)
 
 
-def _validate_output_target(name, value):
-    if value is None or value is _Capture.CAPTURE:
+def _validate_output_target(name: str, value: object) -> None:
+    if value is None or value is Capture.CAPTURE:
         return
 
     if isinstance(value, type) and issubclass(value, OutputPipe):
         warnings.warn(
             f"Passing a pipe.OutputPipe class to {name} is deprecated, pass an object with a write(bytes) method "
-            "like io.BytesIO instead",
+            + "like io.BytesIO instead",
             DeprecationWarning,
             stacklevel=3,
         )
@@ -588,18 +840,18 @@ def _validate_output_target(name, value):
         raise TypeError(f"{name} must be CAPTURE, None, or an object with a write(bytes) method, got {value!r}")
 
 
-def _resolve_output_target(value, tree, name):
+def _resolve_output_target(value: _OutputTarget, tree: TreeConnect, name: str) -> BinaryWriter | OutputPipe | None:
     """Returns the object the output pipe reader writes to for the stdout/stderr value."""
-    if value is _Capture.CAPTURE:
+    if value is Capture.CAPTURE:
         return io.BytesIO()
-    if isinstance(value, type) and issubclass(value, OutputPipe):
+    if isinstance(value, type):
         return value(tree, name)
     return value
 
 
-def _get_output(value, target):
+def _get_output(value: _OutputTarget, target: BinaryWriter | OutputPipe | None) -> bytes | None:
     """Returns the stdout/stderr value returned by run_executable."""
-    if value is _Capture.CAPTURE:
+    if value is Capture.CAPTURE and isinstance(target, io.BytesIO):
         return target.getvalue()
     if isinstance(target, OutputPipe):
         return target.get_output()

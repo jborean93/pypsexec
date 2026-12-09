@@ -17,9 +17,11 @@
 * `run_executable()` now accepts an object with a `write(bytes)` method, like `io.BytesIO` or a binary file, for `stdout` and `stderr` to stream the output to as it is received
     * The default `pypsexec.CAPTURE` keeps the existing behaviour of returning the output as bytes
     * Set to `None` to discard the output
+    * Passing an object with `asynchronous` or `interactive` set raises an error as no output is available, like `stdin` already does
     * Passing a `pypsexec.pipe.OutputPipe` class is deprecated and will be removed in a future version
     * Errors raised while reading or handling the output are now raised by `run_executable()` instead of being lost in the background thread
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
+* Added type annotations to the public API and a `py.typed` marker so type checkers use them
 
 ## 0.3.0 - 2021-10-22
 
