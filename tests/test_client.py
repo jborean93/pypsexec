@@ -35,6 +35,17 @@ from smbprotocol.tree import (
 from pypsexec import (
     CAPTURE,
 )
+from pypsexec._paexec import (
+    PAExecMsg,
+    PAExecMsgId,
+    PAExecReturnBuffer,
+    ProcessPriority,
+    get_unique_id,
+)
+from pypsexec._scmr import (
+    EnumServiceState,
+    ServiceType,
+)
 from pypsexec.client import (
     Client,
 )
@@ -42,20 +53,9 @@ from pypsexec.exceptions import (
     PAExecException,
     PypsexecException,
 )
-from pypsexec.paexec import (
-    PAExecMsg,
-    PAExecMsgId,
-    PAExecReturnBuffer,
-    ProcessPriority,
-    get_unique_id,
-)
 from pypsexec.pipe import (
     OutputPipe,
     OutputPipeBytes,
-)
-from pypsexec.scmr import (
-    EnumServiceState,
-    ServiceType,
 )
 
 
@@ -311,7 +311,7 @@ class TestClient:
         monkeypatch.setattr("pypsexec.client.TreeConnect", lambda *args, **kwargs: mock.MagicMock())
         monkeypatch.setattr("pypsexec.client.open_pipe", lambda *args, **kwargs: main_pipe)
         monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock())
-        monkeypatch.setattr("pypsexec.pipe.open_pipe", open_output_pipe)
+        monkeypatch.setattr("pypsexec._pipe.open_pipe", open_output_pipe)
         return main_pipe
 
     def test_proc_capture_default(self, monkeypatch):

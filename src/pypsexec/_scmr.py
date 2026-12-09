@@ -32,11 +32,7 @@ from smbprotocol.tree import (
     TreeConnect,
 )
 
-from pypsexec.exceptions import (
-    PypsexecException,
-    SCMRException,
-)
-from pypsexec.rpc import (
+from pypsexec._rpc import (
     BindAckPDU,
     BindPDU,
     ContextElement,
@@ -46,6 +42,10 @@ from pypsexec.rpc import (
     ResponsePDU,
     SyntaxIdElement,
     parse_pdu,
+)
+from pypsexec.exceptions import (
+    PypsexecException,
+    SCMRException,
 )
 
 log = logging.getLogger(__name__)
