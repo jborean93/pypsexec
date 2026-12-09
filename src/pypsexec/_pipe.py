@@ -12,6 +12,9 @@ import threading
 import typing as t
 import warnings
 
+from smbprotocol import (
+    MAX_PAYLOAD_SIZE,
+)
 from smbprotocol.connection import (
     NtStatus,
 )
@@ -129,6 +132,10 @@ class FSCTLPipeWait:
         )
 
 
+# The stdout and stderr OutputPipeReader threads each have at most one 1 credit read outstanding.
+_RESERVED_READER_CREDITS = 2
+
+
 class InputPipe:
     def __init__(self, tree: TreeConnect, name: str) -> None:
         """
@@ -158,7 +165,36 @@ class InputPipe:
 
     def write(self, data: bytes) -> None:
         log.info("Sending bytes to Input Named Pipe: %s" % self.name)
-        self.pipe.write(data, 0)
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            chunk_size, credit_request = self._next_write_size()
+            chunk = view[offset : offset + chunk_size].tobytes()
+            write_msg, write_resp_func = self.pipe.write(chunk, 0, send=False)
+            request = self.connection.send(write_msg, sid=self.sid, tid=self.tid, credit_request=credit_request)
+            write_resp_func(request)
+            offset += len(chunk)
+
+    def _next_write_size(self) -> tuple[int, int | None]:
+        """Get the size of the next write and the credits to request with it.
+
+        A write costs 1 credit per 64KiB and fails if more credits are needed than are available, so the write size
+        is capped by the credits the connection has. The credits a write of max_write_size needs are requested so the
+        server can grow the window and later writes can be larger.
+        """
+        max_write_size = self.connection.max_write_size or MAX_PAYLOAD_SIZE
+        if not self.connection.supports_multi_credit:
+            # SMB 2.0.2 does not use credit charges, a write is limited to 64KiB.
+            return min(max_write_size, MAX_PAYLOAD_SIZE), None
+
+        with self.connection.sequence_lock:
+            available = self.connection.sequence_window["high"] - self.connection.sequence_window["low"]
+
+        # The stdout and stderr readers share the connection and each send a 1 credit read whenever their previous
+        # one completes, leave enough for them so the write does not race them for the last credits.
+        usable = max(1, available - _RESERVED_READER_CREDITS)
+        wanted = -(-max_write_size // MAX_PAYLOAD_SIZE) + _RESERVED_READER_CREDITS
+        return min(max_write_size, usable * MAX_PAYLOAD_SIZE), wanted
 
     def close(self) -> None:
         log.info("Closing Input Named Pipe: %s" % self.name)

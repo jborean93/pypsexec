@@ -2,6 +2,7 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import collections.abc as c
+import threading
 import uuid
 
 from smbprotocol.header import NtStatus as NtStatus
@@ -16,6 +17,10 @@ class Connection:
     transport: object | None
     # Set from the negotiate response in connect().
     max_write_size: int | None
+    supports_multi_credit: bool
+    # Guarded by sequence_lock, the message ids available to send with, high - low is the available credits.
+    sequence_window: dict[str, int]
+    sequence_lock: threading.Lock
 
     def __init__(self, guid: uuid.UUID, server_name: str, port: int = 445, require_signing: bool = True) -> None: ...
     def connect(

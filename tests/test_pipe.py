@@ -25,6 +25,7 @@ from pypsexec import (
 from pypsexec._pipe import (
     BinaryWriter,
     FSCTLPipeWait,
+    InputPipe,
     OutputPipeReader,
 )
 from pypsexec.pipe import (
@@ -239,6 +240,83 @@ class TestOutputPipeLegacy:
         actual = _run(_tree(), BadPipe(_tree(), "name"))
         assert isinstance(actual.exception, ValueError)
         assert pipe.responses == []
+
+
+class TestInputPipe:
+    def _setup(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        credits: c.Iterable[int],
+        max_write_size: int = 8 * 65536,
+        multi_credit: bool = True,
+    ) -> tuple[InputPipe, mock.MagicMock, list[bytes]]:
+        """Each write sees the next available credits from credits."""
+        tree = _tree()
+        connection = tree.session.connection
+        connection.max_write_size = max_write_size
+        connection.supports_multi_credit = multi_credit
+        connection.sequence_lock = threading.Lock()
+        connection.sequence_window = {"low": 0, "high": 0}
+        available = iter(credits)
+        written: list[bytes] = []
+
+        def write(data: bytes, *_args: object, **_kwargs: object) -> tuple[bytes, mock.MagicMock]:
+            written.append(data)
+            return data, mock.MagicMock(return_value=len(data))
+
+        def next_window(*_args: object, **_kwargs: object) -> None:
+            connection.sequence_window["high"] = connection.sequence_window["low"] + next(available, 0)
+
+        pipe = mock.MagicMock()
+        pipe.write.side_effect = write
+        monkeypatch.setattr("pypsexec._pipe.open_pipe", mock.MagicMock(return_value=pipe))
+        input_pipe = InputPipe(tree, "name")
+
+        # Set the window for the first write and after each one is sent for the next.
+        next_window()
+        connection.send.side_effect = next_window
+        return input_pipe, connection, written
+
+    def test_write_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        input_pipe, connection, written = self._setup(monkeypatch, [])
+        input_pipe.write(b"")
+        assert written == []
+        connection.send.assert_not_called()
+
+    def test_write_fits_in_one_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = b"a" * (3 * 65536)
+        input_pipe, connection, written = self._setup(monkeypatch, [10, 10])
+        input_pipe.write(data)
+        assert written == [data]
+        # The credits for a max_write_size write plus the reader reserve are requested.
+        assert connection.send.call_args.kwargs["credit_request"] == 8 + 2
+
+    def test_write_split_by_available_credits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = bytes(i % 256 for i in range(10 * 65536 + 5))
+        # 3 credits leaves 1 for the write, then the window grows.
+        input_pipe, _, written = self._setup(monkeypatch, [3, 6, 100, 100])
+        input_pipe.write(data)
+        assert [len(w) for w in written] == [65536, 4 * 65536, 5 * 65536 + 5]
+        assert b"".join(written) == data
+
+    def test_write_capped_by_max_write_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = b"a" * (3 * 65536)
+        input_pipe, _, written = self._setup(monkeypatch, [100, 100, 100], max_write_size=65536 + 10)
+        input_pipe.write(data)
+        assert [len(w) for w in written] == [65546, 65546, 65516]
+
+    def test_write_with_no_spare_credits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = b"a" * (65536 + 1)
+        input_pipe, _, written = self._setup(monkeypatch, [1, 1])
+        input_pipe.write(data)
+        assert [len(w) for w in written] == [65536, 1]
+
+    def test_write_without_multi_credit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = b"a" * (2 * 65536 + 1)
+        input_pipe, connection, written = self._setup(monkeypatch, [100, 100, 100], multi_credit=False)
+        input_pipe.write(data)
+        assert [len(w) for w in written] == [65536, 65536, 1]
+        assert connection.send.call_args.kwargs["credit_request"] is None
 
 
 def test_capture_repr() -> None:

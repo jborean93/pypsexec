@@ -706,7 +706,7 @@ class Client:
         log.debug(str(start_msg))
         main_pipe.write(start_msg.pack(), 0)
 
-        std_pipes: tuple[OutputPipeReader, OutputPipeReader, InputPipe] | None = None
+        std_pipes: tuple[OutputPipeReader, OutputPipeReader] | None = None
         stdout_target: BinaryWriter | OutputPipe | None = None
         stderr_target: BinaryWriter | OutputPipe | None = None
         if not interactive and not asynchronous:
@@ -725,8 +725,8 @@ class Client:
             stdout_pipe.start()
             stderr_pipe = OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
             stderr_pipe.start()
+            std_pipes = (stdout_pipe, stderr_pipe)
             stdin_pipe = InputPipe(smb_tree, self._stdin_pipe_name)
-            std_pipes = (stdout_pipe, stderr_pipe, stdin_pipe)
 
             # wait until the stdout and stderr pipes have sent their first
             # response
@@ -750,6 +750,11 @@ class Client:
                 if exc.status != NtStatus.STATUS_PIPE_BROKEN:
                     raise exc
                 log.warning("Failed to send data through stdin: %s" % str(exc))
+            finally:
+                # PAExec gives the process the server end of this pipe as its stdin so closing our end is what
+                # signals EOF. Close it once all the input has been sent, otherwise a process that reads stdin,
+                # like PowerShell 2.0 or powershell.exe -Command $input, never sees EOF and never exits.
+                stdin_pipe.close()
 
         # read the final response from the process
         log.info("Reading result of PAExec process")
@@ -757,11 +762,10 @@ class Client:
         log.info("Results read of PAExec process")
 
         if std_pipes is not None:
-            stdout_pipe, stderr_pipe, stdin_pipe = std_pipes
-            log.info("Closing PAExec std* pipes")
+            stdout_pipe, stderr_pipe = std_pipes
+            log.info("Closing PAExec stdout and stderr pipes")
             stdout_pipe.close()
             stderr_pipe.close()
-            stdin_pipe.close()
             pipe_exc = stdout_pipe.exception or stderr_pipe.exception
 
             log.info("Gettings stdout and stderr from pipe buffer queue")
