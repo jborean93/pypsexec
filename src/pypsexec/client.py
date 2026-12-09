@@ -1,12 +1,15 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import io
 import logging
 import os
 import re
 import socket
+import threading
 import time
 import uuid
+import warnings
 from queue import Empty
 
 from smbprotocol.connection import (
@@ -50,7 +53,9 @@ from pypsexec.paexec import (
 )
 from pypsexec.pipe import (
     InputPipe,
-    OutputPipeBytes,
+    OutputPipe,
+    _Capture,
+    _OutputPipeReader,
     open_pipe,
 )
 from pypsexec.scmr import (
@@ -293,8 +298,8 @@ class Client:
         priority=ProcessPriority.NORMAL_PRIORITY_CLASS,
         remote_log_path=None,
         timeout_seconds=0,
-        stdout=OutputPipeBytes,
-        stderr=OutputPipeBytes,
+        stdout=_Capture.CAPTURE,
+        stderr=_Capture.CAPTURE,
         stdin=None,
         wow64=False,
     ):
@@ -347,20 +352,23 @@ class Client:
             log files for the PAExec service process (for debugging purposes)
         :param timeout_seconds: (Int) A timeout that will force the PAExec
             process to stop once reached, default is 0 (no timeout)
-        :param stdout: (pipe.OutputPipe) An class that implements of
-            pipe.OutputPipe that handles the Named Pipe stdout output. The
-            default is pipe.OutputPipeBytes which returns a byte string of the
-            stdout
-        :param stderr: (pipe.OutputPipe) An class that implements of
-            pipe.OutputPipe that handles the Named Pipe stderr output. The
-            default is pipe.OutputPipeBytes which returns a byte string of the
-            stderr
+        :param stdout: Controls how the stdout output is handled. The
+            default pypsexec.CAPTURE returns the output as a byte string. Set to None
+            to discard the output or to an object with a write(bytes) method,
+            like io.BytesIO or a file opened in binary mode, to write the
+            output to as it is received. The object is written to from a
+            background thread and is not closed. Passing a pipe.OutputPipe
+            subclass is deprecated.
+        :param stderr: Controls how the stderr output is handled, see stdout.
+            The same object can be used for both stdout and stderr.
         :param stdin: Either a byte string of generator that yields multiple
             byte strings to send over the stdin pipe.
         :param wow64: Set to True to run the executable as a 32-bit process.
         :return: Tuple(stdout, stderr, rc)
-            stdout: (Bytes) The stdout.get_bytes() return result
-            stderr: (Bytes) The stderr.get_bytes() return result
+            stdout: (Bytes) The stdout output if stdout=CAPTURE, the
+                get_output() value of a deprecated pipe.OutputPipe class,
+                otherwise None. Always None when asynchronous or interactive
+            stderr: (Bytes) The stderr output, same rules as stdout
             rc: (Int) The return code of the process (The pid of the async
                 process when async=True)
         """
@@ -368,6 +376,8 @@ class Client:
             raise PypsexecException("Both run_elevated and run_limited are set, only 1 of these can be true")
         if stdin is not None and (asynchronous or interactive):
             raise PypsexecException("Cannot send stdin data on an interactive or asynchronous process")
+        _validate_output_target("stdout", stdout)
+        _validate_output_target("stderr", stderr)
 
         log.debug("Making sure PAExec service is running")
         self._service.start()
@@ -449,20 +459,26 @@ class Client:
             # create a pipe for stdout, stderr, and stdin and run in a separate
             # thread
             log.info("Connecting to remote pipes to retrieve output")
-            stdout_pipe = stdout(smb_tree, self._stdout_pipe_name)
+            stdout_target = _resolve_output_target(stdout, smb_tree, self._stdout_pipe_name)
+            stderr_target = _resolve_output_target(stderr, smb_tree, self._stderr_pipe_name)
+            stdout_lock = threading.Lock()
+            stderr_lock = stdout_lock if stdout_target is stderr_target else threading.Lock()
+
+            stdout_sent = threading.Event()
+            stderr_sent = threading.Event()
+
+            stdout_pipe = _OutputPipeReader(smb_tree, self._stdout_pipe_name, stdout_target, stdout_lock, stdout_sent)
             stdout_pipe.start()
-            stderr_pipe = stderr(smb_tree, self._stderr_pipe_name)
+            stderr_pipe = _OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
             stderr_pipe.start()
             stdin_pipe = InputPipe(smb_tree, self._stdin_pipe_name)
 
             # wait until the stdout and stderr pipes have sent their first
             # response
             log.debug("Waiting for stdout pipe to send first request")
-            while not stdout_pipe.sent_first:
-                pass
+            stdout_sent.wait()
             log.debug("Waiting for stderr pipe to send first request")
-            while not stderr_pipe.sent_first:
-                pass
+            stderr_sent.wait()
 
             # send any input if there was any
             try:
@@ -490,17 +506,23 @@ class Client:
             stdout_pipe.close()
             stderr_pipe.close()
             stdin_pipe.close()
+            pipe_exc = stdout_pipe.exception or stderr_pipe.exception
+
             log.info("Gettings stdout and stderr from pipe buffer queue")
-            stdout_out = stdout_pipe.get_output()
-            stderr_bytes = stderr_pipe.get_output()
+            stdout_out = _get_output(stdout, stdout_target)
+            stderr_out = _get_output(stderr, stderr_target)
         else:
+            pipe_exc = None
             stdout_out = None
-            stderr_bytes = None
+            stderr_out = None
 
         log.info("Closing main PAExec pipe")
         main_pipe.close()
         log.info("Disconnecting from SMB Tree %s" % smb_tree.share_name)
         smb_tree.disconnect()
+
+        if pipe_exc is not None:
+            raise pipe_exc
 
         log.info("Unpacking PAExecMsg data from process result")
         exe_result = PAExecMsg.unpack(exe_result_raw)
@@ -513,7 +535,7 @@ class Client:
         return_code = rc.return_code
         log.info("Process finished with exit code: %d" % return_code)
         log.debug("RC: %d" % return_code)
-        return stdout_out, stderr_bytes, return_code
+        return stdout_out, stderr_out, return_code
 
     def _empty_queue(self, queue):
         data = b""
@@ -545,3 +567,38 @@ class Client:
         # remove the responses from the SMB outstanding requests
         msgs[0][1](reqs[0])
         msgs[1][1](reqs[1])
+
+
+def _validate_output_target(name, value):
+    if value is None or value is _Capture.CAPTURE:
+        return
+
+    if isinstance(value, type) and issubclass(value, OutputPipe):
+        warnings.warn(
+            f"Passing a pipe.OutputPipe class to {name} is deprecated, pass an object with a write(bytes) method "
+            "like io.BytesIO instead",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return
+
+    if isinstance(value, type) or not callable(getattr(value, "write", None)):
+        raise TypeError(f"{name} must be CAPTURE, None, or an object with a write(bytes) method, got {value!r}")
+
+
+def _resolve_output_target(value, tree, name):
+    """Returns the object the output pipe reader writes to for the stdout/stderr value."""
+    if value is _Capture.CAPTURE:
+        return io.BytesIO()
+    if isinstance(value, type) and issubclass(value, OutputPipe):
+        return value(tree, name)
+    return value
+
+
+def _get_output(value, target):
+    """Returns the stdout/stderr value returned by run_executable."""
+    if value is _Capture.CAPTURE:
+        return target.getvalue()
+    if isinstance(target, OutputPipe):
+        return target.get_output()
+    return None

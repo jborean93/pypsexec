@@ -11,6 +11,11 @@
     * If `create_service()` was called and the service was not explicitly removed, `remove_service()` is called on exit
 * Added the `service_id` keyword argument to `Client` to control the remote service name `PAExec-<service_id>`
 * The default service name is now `PAExec-<random UUID>` instead of `PAExec-<pid>-<hostname>` so multiple clients in the same process do not conflict
+* `run_executable()` now accepts an object with a `write(bytes)` method, like `io.BytesIO` or a binary file, for `stdout` and `stderr` to stream the output to as it is received
+    * The default `pypsexec.CAPTURE` keeps the existing behaviour of returning the output as bytes
+    * Set to `None` to discard the output
+    * Passing a `pypsexec.pipe.OutputPipe` class is deprecated and will be removed in a future version
+    * Errors raised while reading or handling the output are now raised by `run_executable()` instead of being lost in the background thread
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
 
 ## 0.3.0 - 2021-10-22

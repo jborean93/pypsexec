@@ -1,8 +1,29 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import io
+import threading
+from unittest import mock
+
+import pytest
+from smbprotocol.connection import (
+    NtStatus,
+)
+from smbprotocol.exceptions import (
+    SMBResponseException,
+)
+from smbprotocol.header import (
+    SMB2HeaderResponse,
+)
+
+from pypsexec import (
+    CAPTURE,
+)
 from pypsexec.pipe import (
     FSCTLPipeWait,
+    OutputPipe,
+    OutputPipeBytes,
+    _OutputPipeReader,
 )
 
 
@@ -24,3 +45,187 @@ class TestFSCTLPipeWait:
         actual = FSCTLPipeWait.unpack(data)
         assert actual.timeout == 0
         assert actual.name == "pipe"
+
+
+def _pipe_exception(status):
+    header = SMB2HeaderResponse()
+    header["status"] = status
+    return SMBResponseException(header)
+
+
+class FakePipe:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.closed = False
+
+    def read(self, offset, length, send=True):
+        response = self.responses.pop(0)
+
+        def read_resp(request):
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        return "msg", read_resp
+
+    def close(self, get_attributes=True):
+        self.closed = True
+
+
+@pytest.fixture
+def fake_pipe(monkeypatch):
+    holder = {}
+
+    def setup(*responses):
+        pipe = FakePipe(responses)
+        monkeypatch.setattr("pypsexec.pipe.open_pipe", lambda *args, **kwargs: pipe)
+        holder["pipe"] = pipe
+        return pipe
+
+    return setup
+
+
+def _tree():
+    tree = mock.MagicMock()
+    tree.session.connection.send.return_value = "request"
+    return tree
+
+
+def _run(tree, target, lock=None):
+    first_sent = threading.Event()
+    pipe_reader = _OutputPipeReader(tree, "name", target, lock or threading.Lock(), first_sent)
+    pipe_reader.start()
+    first_sent.wait()
+    pipe_reader.close()
+    assert not pipe_reader.is_alive()
+    return pipe_reader
+
+
+class TestOutputPipeReader:
+    def test_writes_to_target(self, fake_pipe):
+        pipe = fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        target = io.BytesIO()
+
+        actual = _run(_tree(), target)
+        assert actual.exception is None
+        assert target.getvalue() == b"firstsecond"
+        assert pipe.closed
+        assert not target.closed
+
+    @pytest.mark.parametrize(
+        "status",
+        [
+            NtStatus.STATUS_PIPE_BROKEN,
+            NtStatus.STATUS_PIPE_CLOSING,
+            NtStatus.STATUS_PIPE_EMPTY,
+            NtStatus.STATUS_PIPE_DISCONNECTED,
+        ],
+    )
+    def test_pipe_close_status(self, fake_pipe, status):
+        fake_pipe(b"data", _pipe_exception(status))
+        target = io.BytesIO()
+
+        actual = _run(_tree(), target)
+        assert actual.exception is None
+        assert target.getvalue() == b"data"
+
+    def test_discard_output(self, fake_pipe):
+        pipe = fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+
+        actual = _run(_tree(), None)
+        assert actual.exception is None
+        assert pipe.responses == []
+        assert pipe.closed
+
+    def test_flushes_target(self, fake_pipe):
+        fake_pipe(b"data", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        target = mock.MagicMock()
+
+        actual = _run(_tree(), target)
+        assert actual.exception is None
+        assert target.mock_calls == [mock.call.write(b"data"), mock.call.flush()]
+
+    def test_target_without_flush(self, fake_pipe):
+        fake_pipe(b"data", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        written = []
+
+        class Writer:
+            def write(self, data):
+                written.append(data)
+
+        actual = _run(_tree(), Writer())
+        assert actual.exception is None
+        assert written == [b"data"]
+
+    def test_write_failure_keeps_draining(self, fake_pipe):
+        pipe = fake_pipe(b"first", b"second", b"third", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        target = mock.MagicMock()
+        target.write.side_effect = [None, OSError("disk full")]
+
+        actual = _run(_tree(), target)
+        assert isinstance(actual.exception, OSError)
+        assert str(actual.exception) == "disk full"
+        assert target.write.call_count == 2
+        target.flush.assert_not_called()
+        assert pipe.responses == []
+        assert pipe.closed
+
+    def test_unexpected_smb_error(self, fake_pipe):
+        pipe = fake_pipe(b"data", _pipe_exception(NtStatus.STATUS_ACCESS_DENIED))
+        target = io.BytesIO()
+
+        actual = _run(_tree(), target)
+        assert isinstance(actual.exception, SMBResponseException)
+        assert actual.exception.status == NtStatus.STATUS_ACCESS_DENIED
+        assert target.getvalue() == b"data"
+        assert pipe.closed
+
+    def test_failure_before_first_request(self, fake_pipe):
+        fake_pipe(b"data")
+        tree = _tree()
+        tree.session.connection.send.side_effect = ConnectionError("lost connection")
+
+        actual = _run(tree, io.BytesIO())
+        assert isinstance(actual.exception, ConnectionError)
+
+    def test_shared_lock_serialises_writes(self, fake_pipe):
+        lock = threading.Lock()
+        fake_pipe(b"data", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+
+        class Writer:
+            locked = None
+
+            def write(self, data):
+                Writer.locked = lock.locked()
+
+        _run(_tree(), Writer(), lock)
+        assert Writer.locked is True
+
+
+class TestOutputPipeLegacy:
+    def test_output_pipe_bytes(self, fake_pipe):
+        fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        target = OutputPipeBytes(_tree(), "name")
+
+        actual = _run(_tree(), target)
+        assert actual.exception is None
+        assert target.name == "name"
+        assert target.get_output() == b"firstsecond"
+
+    def test_handle_output_failure(self, fake_pipe):
+        pipe = fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+
+        class BadPipe(OutputPipe):
+            def handle_output(self, output):
+                raise ValueError("bad output")
+
+            def get_output(self):
+                return None
+
+        actual = _run(_tree(), BadPipe(_tree(), "name"))
+        assert isinstance(actual.exception, ValueError)
+        assert pipe.responses == []
+
+
+def test_capture_repr():
+    assert repr(CAPTURE) == "CAPTURE"
