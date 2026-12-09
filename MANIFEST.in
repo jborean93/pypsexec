@@ -1,3 +1,8 @@
 include LICENSE
 include CHANGELOG.md
 include src/pypsexec/paexec.exe
+exclude .coverage
+exclude .gitignore
+recursive-include build_helpers *
+recursive-include tests *
+recursive-exclude tests *.pyc

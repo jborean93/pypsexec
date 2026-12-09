@@ -1,0 +1,5 @@
+[paths]
+source =
+    src/pypsexec
+    **/dist-packages/pypsexec
+    **/site-packages/pypsexec

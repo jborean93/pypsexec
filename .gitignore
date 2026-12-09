@@ -109,3 +109,6 @@ ENV/
 
 # MacOS File
 .DS_Store
+
+# Local scratch files
+scratch/
