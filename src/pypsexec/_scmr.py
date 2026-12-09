@@ -7,6 +7,7 @@ import dataclasses
 import enum
 import logging
 import struct
+import time
 import typing as t
 import uuid
 
@@ -366,29 +367,61 @@ class Service:
             if exc.return_code != ScmrReturnValues.ERROR_SERVICE_NOT_ACTIVE:
                 raise exc
 
-    def create(self, path: str) -> None:
+    def create(self, path: str, timeout: float = 30) -> None:
+        """
+        Creates the service, an existing service with the same name is used
+        as is.
+
+        :param path: The binary path of the service.
+        :param timeout: Wait up to this many seconds for an existing service
+            that is marked for deletion to be removed before creating it. The
+            SCM only removes a service once it has stopped and all handles to
+            it are closed.
+        """
         scmr, scmr_handle = self._get_scmr()
-        if self._open_service():
+        if self._handle:
             return
 
-        self._handle = scmr.create_service_w(
-            scmr_handle,
-            self.name,
-            self.name,
-            DesiredAccess.SERVICE_QUERY_STATUS
-            | DesiredAccess.SERVICE_START
-            | DesiredAccess.SERVICE_STOP
-            | DesiredAccess.DELETE,
-            ServiceType.SERVICE_WIN32_OWN_PROCESS,
-            StartType.SERVICE_DEMAND_START,
-            ErrorControl.SERVICE_ERROR_NORMAL,
-            path,
-            None,
-            0,
-            None,
-            None,
-            None,
-        )[1]
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self._handle = scmr.create_service_w(
+                    scmr_handle,
+                    self.name,
+                    self.name,
+                    DesiredAccess.SERVICE_QUERY_STATUS
+                    | DesiredAccess.SERVICE_START
+                    | DesiredAccess.SERVICE_STOP
+                    | DesiredAccess.DELETE,
+                    ServiceType.SERVICE_WIN32_OWN_PROCESS,
+                    StartType.SERVICE_DEMAND_START,
+                    ErrorControl.SERVICE_ERROR_NORMAL,
+                    path,
+                    None,
+                    0,
+                    None,
+                    None,
+                    None,
+                )[1]
+                return
+            except SCMRException as exc:
+                if exc.return_code == ScmrReturnValues.ERROR_SERVICE_EXISTS:
+                    log.debug("Service %s already exists, using the existing service" % self.name)
+                    self._open_service()
+                    return
+                elif exc.return_code != ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE:
+                    raise
+
+            # OpenService succeeds on a service marked for deletion so only
+            # CreateService tells us the existing one is still going away.
+            if time.monotonic() >= deadline:
+                raise PypsexecException(
+                    f"Timed out after {timeout} seconds waiting for service {self.name} marked for deletion to be "
+                    + "removed, it may still be stopping or another process has a handle open to it"
+                )
+
+            log.debug("Waiting for service %s marked for deletion to be removed" % self.name)
+            time.sleep(0.5)
 
     def delete(self) -> None:
         scmr = self._get_scmr()[0]
@@ -397,7 +430,15 @@ class Service:
             return
 
         self.stop()
-        scmr.delete_service(handle)
+        try:
+            scmr.delete_service(handle)
+        except SCMRException as exc:
+            # Something else, like cleanup() on another client, has already
+            # deleted the service. It is removed once stopped and all handles
+            # are closed, the same outcome as deleting it here.
+            if exc.return_code != ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE:
+                raise
+            log.debug("Service %s is already marked for deletion" % self.name)
 
         # The SCM only removes the service once all handles are closed, the
         # handle is also no longer valid for a subsequent create() call.
