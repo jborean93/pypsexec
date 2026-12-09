@@ -375,6 +375,11 @@ class Service:
         self.stop()
         self._scmr.delete_service(self._handle)
 
+        # The SCM only removes the service once all handles are closed, the
+        # handle is also no longer valid for a subsequent create() call.
+        self._scmr.close_service_handle_w(self._handle)
+        self._handle = None
+
     def _open_service(self):
         if self._handle:
             return self._handle

@@ -213,7 +213,7 @@ before the policies are enacted.
 Here is an example of how to run a command with this library
 
 ```python
-from pypsexec.client import Client
+from pypsexec import Client
 
 # creates an encrypted connection to the host with the username and password
 c = Client("hostname", username="username", password="password")
@@ -229,8 +229,10 @@ c = Client("hostname")
 # without a password
 c = Client("hostname", username="username@DOMAIN.LOCAL")
 
-c.connect()
-try:
+# using the client as a context manager connects on entry and on exit will
+# remove the service if create_service() was called and then disconnect, even
+# if an exception is raised
+with Client("hostname", ...) as c:
     c.create_service()
 
     # After creating the service, you can run multiple exe's without
@@ -254,28 +256,24 @@ try:
                                           username="local-user",
                                           password="password",
                                           run_elevated=True)
-finally:
-    c.remove_service()
-    c.disconnect()
 ```
 
 In the case of a fatal failure, this project may leave behind some the PAExec
-payload in `C:\Windows` or the service still installed. As these are uniquely
-named they can build up over time. They can be manually removed but you can
+payload in `C:\Windows` or the service still installed. Each `Client` names
+its service and executable `PAExec-<service_id>`, where `service_id` defaults
+to a random UUID, so these can build up over time. They can be manually removed but you can
 also use pypsexec to cleanup them all up at once. To do this run
 
 ```python
-from pypsexec.client import Client
+from pypsexec import Client
 
-c = Client("server", username="username", password="password")
-c.connect()
-c.cleanup()  # this is where the magic happens
-c.disconnect()
+with Client("server", username="username", password="password") as c:
+    c.cleanup()  # this is where the magic happens
 ```
 
 The script will delete any files that match `C:\Windows\PAExec-*` and any
 services that match `PAExec-*`. For an individual run, the `remove_service()`
-function should still be used.
+function, or using the `Client` as a context manager, should still be used.
 
 ### Client Options
 
@@ -287,6 +285,7 @@ options that can be set to control the process. These args are;
 * `password`: The password for `username`. Can be `None` if `python-gssapi` is installed and a ticket has been granted for the user specified
 * `port`: Override the default port of `445` when connecting to the server
 * `encrypt`: Whether to encrypt the messages or not, default is `True`. Server 2008, 2008 R2 and Windows 7 hosts do not support SMB Encryption and need this to be set to `False`
+* `service_id`: (keyword only) A unique identifier used to name the remote service and executable as `PAExec-<service_id>`, defaults to a random UUID. It can only contain `A-Z`, `a-z`, `0-9`, `.`, `_`, and `-` and must be no more than 128 characters. Clients connecting to the same host at the same time must use a different id
 
 
 ### Run Executable Options

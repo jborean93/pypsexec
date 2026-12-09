@@ -3,6 +3,7 @@
 
 import logging
 import os
+import re
 import socket
 import time
 import uuid
@@ -60,9 +61,37 @@ from pypsexec.scmr import (
 
 log = logging.getLogger(__name__)
 
+# The id is used in the service name, executable name, and pipe names so is
+# limited to characters that are valid in all of them. The length is capped
+# well below the 256 character limit for service and pipe names.
+_SERVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
 
 class Client:
-    def __init__(self, server, username=None, password=None, port=445, encrypt=True):
+    def __init__(self, server, username=None, password=None, port=445, encrypt=True, *, service_id=None):
+        """
+        The main client used to run processes on a remote Windows host.
+
+        :param server: The hostname or IP address of the server.
+        :param username: The username to authenticate with, None uses the
+            Kerberos credential cache.
+        :param password: The password for username.
+        :param port: The SMB port to connect to.
+        :param encrypt: Whether to require SMB encryption.
+        :param service_id: A unique identifier used to name the PAExec
+            service as PAExec-<service_id>. It must only contain the
+            characters A-Z, a-z, 0-9, '.', '_', '-' and be no more than 128
+            characters long. Defaults to a random UUID. Clients connecting to
+            the same host at the same time must use different ids.
+        """
+        if service_id is None:
+            service_id = uuid.uuid4().hex
+        elif not _SERVICE_ID_PATTERN.match(service_id):
+            raise ValueError(
+                "service_id must only contain the characters A-Z, a-z, 0-9, '.', '_', '-' and be between 1 and 128 "
+                f"characters long, got: {service_id!r}"
+            )
+
         self.server = server
         self.port = port
         self.pid = os.getpid()
@@ -70,15 +99,47 @@ class Client:
         self.connection = Connection(uuid.uuid4(), server, port)
         self.session = Session(self.connection, username, password, require_encryption=encrypt)
 
-        self.service_name = "PAExec-%d-%s" % (self.pid, self.current_host)
+        self.service_id = service_id
+        self.service_name = f"PAExec-{service_id}"
         log.info("Creating PyPsexec Client with unique name: %s" % self.service_name)
-        self._exe_file = "%s.exe" % self.service_name
-        self._stdout_pipe_name = "PaExecOut%s%d" % (self.current_host, self.pid)
-        self._stderr_pipe_name = "PaExecErr%s%d" % (self.current_host, self.pid)
-        self._stdin_pipe_name = "PaExecIn%s%d" % (self.current_host, self.pid)
-        self._unique_id = get_unique_id(self.pid, self.current_host)
+        self._exe_file = f"{self.service_name}.exe"
+
+        # PAExec names the stdio pipes from the computer name and pid sent in
+        # the start message. Only the pipe names use these values, so the
+        # service name is used instead of the hostname to keep them unique
+        # for each client rather than each Python process.
+        self._comp_name = self.service_name
+        self._stdout_pipe_name = f"PaExecOut{self._comp_name}{self.pid}"
+        self._stderr_pipe_name = f"PaExecErr{self._comp_name}{self.pid}"
+        self._stdin_pipe_name = f"PaExecIn{self._comp_name}{self.pid}"
+        self._unique_id = get_unique_id(self.pid, self._comp_name)
         log.info("Generated unique ID for PyPsexec Client: %d" % self._unique_id)
         self._service = Service(self.service_name, self.session)
+        self._service_created = False
+
+    def __enter__(self):
+        try:
+            self.connect()
+        except BaseException:
+            # Ensure a partially established connection doesn't leave the
+            # socket open. Any cleanup failure is logged so the original
+            # connection error is what gets raised.
+            try:
+                self.disconnect()
+            except Exception:
+                log.exception("Failed to clean up connection after connect failure")
+            raise
+
+        return self
+
+    def __exit__(self, *args, **kwargs):
+        # Any failure here is raised with the exception from the with block
+        # (if any) set as its __context__ so the full chain is shown.
+        try:
+            if self._service_created:
+                self.remove_service()
+        finally:
+            self.disconnect()
 
     def connect(self, timeout=60):
         log.info("Setting up SMB Connection to %s:%d" % (self.server, self.port))
@@ -90,9 +151,14 @@ class Client:
 
     def disconnect(self):
         log.info("Closing handle of PAExec service and SCMR")
-        self._service.close()
-        log.info("Closing SMB Connection")
-        self.connection.disconnect(close=False)
+        try:
+            self._service.close()
+        finally:
+            # The transport is only created in connect(), skip if the client
+            # was never connected or the connection failed before it was set.
+            if self.connection.transport is not None:
+                log.info("Closing SMB Connection")
+                self.connection.disconnect(close=False)
 
     def create_service(self):
         # check if the service exists and delete it
@@ -113,6 +179,9 @@ class Client:
             CreateDisposition.FILE_OVERWRITE_IF,
             CreateOptions.FILE_NON_DIRECTORY_FILE,
         )
+        # The executable now exists on the remote host, mark it so the
+        # context manager knows to remove it even if a later step fails.
+        self._service_created = True
         log.info("Creating PAExec executable at %s\\%s" % (smb_tree.share_name, self._exe_file))
         for data, o in paexec_out_stream(self.connection.max_write_size):
             paexec_file.write(data, o)
@@ -132,6 +201,9 @@ class Client:
         the create_service function. This does not remove any older executables
         or services from previous runs, use cleanup() instead for that purpose.
         """
+        # Cleared upfront so a failed explicit call isn't retried on exit.
+        self._service_created = False
+
         # Stops/remove the PAExec service and removes the executable
         log.debug("Deleting PAExec service at the end of the process")
         self._service.delete()
@@ -362,7 +434,7 @@ class Client:
         settings_resp.check_resp()
 
         # start the process now
-        start_buffer = PAExecStartBuffer(process_id=self.pid, comp_name=self.current_host)
+        start_buffer = PAExecStartBuffer(process_id=self.pid, comp_name=self._comp_name)
         start_msg = PAExecMsg(
             msg_id=PAExecMsgId.MSGID_START_APP,
             unique_id=self._unique_id,
