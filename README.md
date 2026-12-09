@@ -256,6 +256,13 @@ with Client("hostname", ...) as c:
                                           username="local-user",
                                           password="password",
                                           run_elevated=True)
+
+    # stream the output to a file and discard stderr
+    with open("output.txt", mode="wb") as fd:
+        _, _, rc = c.run_executable("cmd.exe",
+                                    arguments="/c dir C:\\Windows",
+                                    stdout=fd,
+                                    stderr=None)
 ```
 
 In the case of a fatal failure, this project may leave behind some the PAExec
@@ -310,8 +317,8 @@ how the remote process will work. These args are;
 * `priority`: (pypsexec.ProcessPriority) The priority level of the process, default `NORMAL_PRIORITY_CLASS`
 * `remote_log_path`: (string) A path on the remote host to log the PAExec service details
 * `timeout_seconds`: (int) The maximum time the process can run for, default is `0` (no timeout)
-* `stdout`: (pipe.OutputPipe) A class that implements pipe.OutputPipe that controls how the stdout output is processed and returned, will default to returning the byte string of the stdout. Is ignored when `interactive=True` and `asynchronous=True`
-* `stderr`: (pipe.OutputPipe) A class that implements pipe.OutputPipe that controls how the stderr output is processed and returned, will default to returning the byte string of the stderr. Is ignored when `interactive=True` and `asynchronous=True`
+* `stdout`: Controls how the stdout output is handled, default `pypsexec.CAPTURE` returns the output as a byte string. Set to `None` to discard the output or to an object with a `write(bytes)` method, like `io.BytesIO` or a file opened in binary mode, to have the output written to it as it is received; the returned stdout is then `None`. The object is written to from a background thread and is not closed. Passing a `pipe.OutputPipe` class is deprecated, the returned stdout is then the value of its `get_output()`. Is ignored when `interactive=True` and `asynchronous=True`
+* `stderr`: Controls how the stderr output is handled, same options as `stdout`. The same object can be passed to both `stdout` and `stderr` to merge the output. Is ignored when `interactive=True` and `asynchronous=True`
 * `stdin`: (bytes/generator) A byte string or generator that yields a byte string to send over the stdin pipe, does not work with `interactive=True` and `asynchronous=True`
 * `wow64`: (bool) Set to `True` to run the executable in 32-bit mode on 64-bit systems. This does nothing on 32-bit systems, default `False`
 

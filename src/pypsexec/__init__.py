@@ -6,11 +6,16 @@ from logging import NullHandler
 
 from .client import Client
 from .paexec import ProcessPriority
+from .pipe import _Capture
+
+CAPTURE = _Capture.CAPTURE
+"""Capture the stdout/stderr output and return it as bytes from Client.run_executable."""
 
 logger = logging.getLogger(__name__)
 logger.addHandler(NullHandler())
 
 __all__ = [
+    "CAPTURE",
     "Client",
     "ProcessPriority",
 ]

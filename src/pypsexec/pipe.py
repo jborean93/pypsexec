@@ -2,6 +2,7 @@
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import dataclasses
+import enum
 import logging
 import struct
 import threading
@@ -147,25 +148,52 @@ class InputPipe:
         self.pipe.close(get_attributes=False)
 
 
-class OutputPipe(threading.Thread, metaclass=ABCMeta):
-    def __init__(self, tree, name):
+class _Capture(enum.Enum):
+    CAPTURE = "capture"
+
+    def __repr__(self) -> str:
+        return "CAPTURE"
+
+
+_PIPE_CLOSE_ERRORS = (
+    NtStatus.STATUS_PIPE_BROKEN,
+    NtStatus.STATUS_PIPE_CLOSING,
+    NtStatus.STATUS_PIPE_EMPTY,
+    NtStatus.STATUS_PIPE_DISCONNECTED,
+)
+
+
+class _OutputPipeReader(threading.Thread):
+    def __init__(self, tree, name, target, lock, first_sent):
         """
-        Base class for an Output/Read pipe that reads the output from a Named
-        Pipe in a separate thread and sends that data to the handle_output
-        method defined by the implementation class. This should not be used
-        directly, i.e. use OutputPipeBytes instead which returns the Named
-        Pipe output as a byte string.
+        Reads the output from a Named Pipe in a separate thread until the pipe
+        is closed by the remote end. Each chunk read is written to target.
+
+        Any exception raised while reading or writing is stored in
+        self.exception so the caller can re-raise it after close() is called.
+        If writing to the target fails the pipe is still drained so the remote
+        process isn't blocked.
 
         :param tree: The SMB tree connected to IPC$
         :param name: The name of the output Named Pipe
+        :param target: An object with a write(bytes) method, an OutputPipe
+            instance (deprecated), or None to discard the output.
+        :param lock: The lock to hold when writing to the target, shared with
+            any other reader writing to the same target.
+        :param first_sent: A threading.Event that is set once the first read
+            request has been sent, or the thread has failed before it could.
         """
-        super().__init__()
+        super().__init__(daemon=True)
         log.info("Initialising Output Named Pipe with the name: %s" % name)
         self.name = name
-        self.connection = tree.session.connection
-        self.sid = tree.session.session_id
-        self.tid = tree.tree_connect_id
-        self.pipe = open_pipe(
+        self.exception = None
+        self._connection = tree.session.connection
+        self._sid = tree.session.session_id
+        self._tid = tree.tree_connect_id
+        self._output_target = target
+        self._output_lock = lock
+        self._first_sent = first_sent
+        self._pipe = open_pipe(
             tree,
             name,
             FilePipePrinterAccessMask.FILE_READ_DATA
@@ -175,7 +203,6 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
             | FilePipePrinterAccessMask.SYNCHRONIZE,
             fsctl_wait=True,
         )
-        self.sent_first = False
 
     def run(self):
         # read from the pipe and close it at the end
@@ -184,41 +211,94 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
             while True:
                 # get the read request and sent it so we can let the parent
                 # thread know it can continue before we are blocked by the read
-                read_msg, read_resp_func = self.pipe.read(0, 1024, send=False)
+                read_msg, read_resp_func = self._pipe.read(0, 1024, send=False)
                 log.debug("Sending SMB Read request for Output Named Pipe: %s" % self.name)
-                request = self.connection.send(read_msg, sid=self.sid, tid=self.tid)
-                self.sent_first = True
+                request = self._connection.send(read_msg, sid=self._sid, tid=self._tid)
+                self._first_sent.set()
                 try:
                     log.debug("Reading SMB Read response for Output Named Pipe: %s" % self.name)
                     pipe_out = read_resp_func(request)
                     log.debug("Received SMB Read response for Output Named Pipe: %s" % self.name)
-                    self.handle_output(pipe_out)
                 except SMBResponseException as exc:
                     # if the error was the pipe was broken exit the loop
                     # otherwise the error is serious so throw it
-                    close_errors = [
-                        NtStatus.STATUS_PIPE_BROKEN,
-                        NtStatus.STATUS_PIPE_CLOSING,
-                        NtStatus.STATUS_PIPE_EMPTY,
-                        NtStatus.STATUS_PIPE_DISCONNECTED,
-                    ]
-                    if exc.status in close_errors:
+                    if exc.status in _PIPE_CLOSE_ERRORS:
                         log.debug(
                             "%s received for Output Named Pipe: %s, "
                             "ending thread" % (str(exc.header["status"]), self.name)
                         )
                         break
-                    else:
-                        raise exc
+                    raise
+
+                self._write(pipe_out)
+
+            self._flush()
+        except BaseException as exc:
+            self.exception = exc
+            log.debug("Output Named Pipe %s thread failed", self.name, exc_info=True)
         finally:
+            # make sure the parent thread is not blocked forever if we failed
+            # before sending the first request
+            self._first_sent.set()
             log.debug("Closing Output Named Pipe: %s" % self.name)
-            self.pipe.close(get_attributes=False)
+            try:
+                self._pipe.close(get_attributes=False)
+            except Exception as exc:
+                if self.exception is None:
+                    self.exception = exc
         log.debug("Output Named Pipe %s thread finished" % self.name)
+
+    def _write(self, output):
+        target = self._output_target
+        if target is None:
+            return
+
+        try:
+            with self._output_lock:
+                if isinstance(target, OutputPipe):
+                    target.handle_output(output)
+                else:
+                    target.write(output)
+        except Exception as exc:
+            # keep draining the pipe so the remote process isn't blocked, the
+            # exception is raised once the process has finished
+            self.exception = exc
+            self._output_target = None
+            log.debug("Failed to write output of Named Pipe %s to target", self.name, exc_info=True)
+
+    def _flush(self):
+        flush = getattr(self._output_target, "flush", None)
+        if flush is not None:
+            with self._output_lock:
+                flush()
+
+    def close(self):
+        log.info("Closing Output Named Pipe: %s" % self.name)
+        self.join(timeout=5)
+        if self.is_alive():
+            warnings.warn("Timeout while waiting for pipe thread to close: %s" % self.name, TheadCloseTimeoutWarning)
+
+
+class OutputPipe(metaclass=ABCMeta):
+    def __init__(self, tree, name):
+        """
+        Deprecated: pass an object with a write(bytes) method, like
+        io.BytesIO, as stdout/stderr to Client.run_executable instead.
+
+        Base class used to process the output of a Named Pipe. The pipe is
+        read in a separate thread and each chunk is passed to handle_output.
+        The value returned by get_output is returned by
+        Client.run_executable.
+
+        :param tree: The SMB tree connected to IPC$
+        :param name: The name of the output Named Pipe
+        """
+        self.name = name
 
     @abstractmethod
     def handle_output(self, output):
         """
-        The method called in the running thread whenever any data was read
+        The method called in the reading thread whenever any data was read
         from the Named Pipe.
 
         :param output: a byte string of the output that was received from the
@@ -236,16 +316,13 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
         """
         pass  # pragma: no cover
 
-    def close(self):
-        log.info("Closing Output Named Pipe: %s" % self.name)
-        self.join(timeout=5)
-        if self.is_alive():
-            warnings.warn("Timeout while waiting for pipe thread to close: %s" % self.name, TheadCloseTimeoutWarning)
-
 
 class OutputPipeBytes(OutputPipe):
     def __init__(self, tree, name):
-        """An impl of OuputPipe that stores the output buffer as bytes"""
+        """
+        Deprecated: use io.BytesIO or another binary writer, like
+        io.BufferedWriter, instead for the stdout/stderr argument.
+        """
         self.pipe_buffer = b""
         super().__init__(tree, name)
 

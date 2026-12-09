@@ -1,6 +1,7 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import io
 import os
 import time
 import uuid
@@ -13,6 +14,9 @@ from smbprotocol.connection import (
 )
 from smbprotocol.exceptions import (
     SMBResponseException,
+)
+from smbprotocol.header import (
+    SMB2HeaderResponse,
 )
 from smbprotocol.open import (
     CreateDisposition,
@@ -28,6 +32,9 @@ from smbprotocol.tree import (
     TreeConnect,
 )
 
+from pypsexec import (
+    CAPTURE,
+)
 from pypsexec.client import (
     Client,
 )
@@ -36,16 +43,26 @@ from pypsexec.exceptions import (
     PypsexecException,
 )
 from pypsexec.paexec import (
+    PAExecMsg,
+    PAExecMsgId,
+    PAExecReturnBuffer,
     ProcessPriority,
     get_unique_id,
 )
 from pypsexec.pipe import (
     OutputPipe,
+    OutputPipeBytes,
 )
 from pypsexec.scmr import (
     EnumServiceState,
     ServiceType,
 )
+
+
+def _pipe_exception(status):
+    header = SMB2HeaderResponse()
+    header["status"] = status
+    return SMBResponseException(header)
 
 
 class TestClient:
@@ -245,6 +262,145 @@ class TestClient:
             client.run_executable("whoami", interactive=True, stdin=b"")
         assert str(exc.value) == "Cannot send stdin data on an interactive or asynchronous process"
 
+    @pytest.mark.parametrize("value", [b"bytes", "string", 1, object(), io.BytesIO])
+    def test_proc_invalid_output_target(self, value):
+        client = Client("server", "username", "password")
+        with pytest.raises(TypeError, match="stdout must be CAPTURE, None, or an object with a write"):
+            client.run_executable("whoami", stdout=value)
+
+    def test_proc_invalid_stderr_target(self):
+        client = Client("server", "username", "password")
+        with pytest.raises(TypeError, match="stderr must be CAPTURE, None, or an object with a write"):
+            client.run_executable("whoami", stderr=io.StringIO)
+
+    def _mock_run(self, monkeypatch, client, stdout=(), stderr=(), rc=0, result_msg_id=PAExecMsgId.MSGID_OK):
+        """Mocks the SMB layer of run_executable, stdout/stderr are the chunks returned by each pipe."""
+        pipes = {
+            client._stdout_pipe_name: list(stdout) + [_pipe_exception(NtStatus.STATUS_PIPE_BROKEN)],
+            client._stderr_pipe_name: list(stderr) + [_pipe_exception(NtStatus.STATUS_PIPE_BROKEN)],
+        }
+
+        def open_output_pipe(tree, name, access_mask, fsctl_wait=False):
+            responses = pipes[name]
+            output_pipe = mock.MagicMock()
+
+            def read(offset, length, send=True):
+                response = responses.pop(0)
+
+                def read_resp(request):
+                    if isinstance(response, BaseException):
+                        raise response
+                    return response
+
+                return "msg", read_resp
+
+            output_pipe.read.side_effect = read
+            return output_pipe
+
+        main_pipe = mock.MagicMock()
+        main_pipe.read.side_effect = [
+            PAExecMsg(msg_id=PAExecMsgId.MSGID_OK, unique_id=client._unique_id).pack(),
+            PAExecMsg(
+                msg_id=result_msg_id,
+                unique_id=client._unique_id,
+                buffer=PAExecReturnBuffer(return_code=rc).pack(),
+            ).pack(),
+        ]
+
+        monkeypatch.setattr(client._service, "start", lambda: None)
+        monkeypatch.setattr("pypsexec.client.TreeConnect", lambda *args, **kwargs: mock.MagicMock())
+        monkeypatch.setattr("pypsexec.client.open_pipe", lambda *args, **kwargs: main_pipe)
+        monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock())
+        monkeypatch.setattr("pypsexec.pipe.open_pipe", open_output_pipe)
+        return main_pipe
+
+    def test_proc_capture_default(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"], stderr=[b"err"], rc=5)
+
+        actual = client.run_executable("whoami")
+        assert actual == (b"out1out2", b"err", 5)
+
+    def test_proc_capture_explicit(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out"], stderr=[b"err"])
+
+        actual = client.run_executable("whoami", stdout=CAPTURE, stderr=CAPTURE)
+        assert actual == (b"out", b"err", 0)
+
+    def test_proc_discard_output(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out"], stderr=[b"err"])
+
+        actual = client.run_executable("whoami", stdout=None, stderr=None)
+        assert actual == (None, None, 0)
+
+    def test_proc_output_writer(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"], stderr=[b"err"])
+
+        stdout = io.BytesIO()
+        actual = client.run_executable("whoami", stdout=stdout)
+        assert actual == (None, b"err", 0)
+        assert stdout.getvalue() == b"out1out2"
+        assert not stdout.closed
+
+    def test_proc_output_shared_writer(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"], stderr=[b"err1", b"err2"])
+
+        output = io.BytesIO()
+        actual = client.run_executable("whoami", stdout=output, stderr=output)
+        assert actual == (None, None, 0)
+        assert sorted([output.getvalue().count(b"out"), output.getvalue().count(b"err")]) == [2, 2]
+        assert len(output.getvalue()) == 16
+
+    def test_proc_output_writer_failure(self, monkeypatch):
+        client = Client("server", "username", "password")
+        main_pipe = self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"])
+
+        stdout = mock.MagicMock()
+        stdout.write.side_effect = OSError("disk full")
+        with pytest.raises(OSError, match="disk full"):
+            client.run_executable("whoami", stdout=stdout)
+
+        # the process result was still read and the pipe cleaned up
+        assert main_pipe.read.call_count == 2
+        main_pipe.close.assert_called_once()
+
+    def test_proc_legacy_output_pipe(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"], stderr=[b"err"])
+
+        class OutputPipeList(OutputPipe):
+            def __init__(self, tree, name):
+                self.pipe_buffer = []
+                super().__init__(tree, name)
+
+            def handle_output(self, output):
+                self.pipe_buffer.append(output)
+
+            def get_output(self):
+                return self.pipe_buffer
+
+        with pytest.warns(
+            DeprecationWarning, match="Passing a pipe.OutputPipe class to std(out|err) is deprecated"
+        ) as w:
+            actual = client.run_executable("whoami", stdout=OutputPipeList, stderr=OutputPipeBytes)
+
+        assert len(w) == 2
+        assert w[0].filename == __file__
+        assert actual == ([b"out1", b"out2"], b"err", 0)
+
+    def test_proc_async_ignores_output(self, monkeypatch):
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, rc=1234)
+
+        stdout = io.BytesIO()
+        actual = client.run_executable("whoami", asynchronous=True, stdout=stdout, stderr=None)
+        assert actual == (None, None, 1234)
+        assert stdout.getvalue() == b""
+
 
 # these are the functional, they only run in the presence of env vars
 class TestClientFunctional:
@@ -320,10 +476,27 @@ class TestClientFunctional:
                 return self.pipe_buffer
 
         arguments = "/c echo first && echo second 1>&2 && echo third"
-        actual = client.run_executable("cmd.exe", arguments=arguments, stdout=OutputPipeList, stderr=OutputPipeList)
+        with pytest.warns(DeprecationWarning, match="Passing a pipe.OutputPipe class"):
+            actual = client.run_executable("cmd.exe", arguments=arguments, stdout=OutputPipeList, stderr=OutputPipeList)
         assert actual[0] == [b"first \r\n", b"third\r\n"]
         assert actual[1] == [b"second  \r\n"]
         assert actual[2] == 0
+        time.sleep(1)
+
+    def test_proc_stdout_stderr_writer(self, client):
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
+        arguments = "/c echo first && echo second 1>&2 && echo third"
+        actual = client.run_executable("cmd.exe", arguments=arguments, stdout=stdout, stderr=stderr)
+        assert actual == (None, None, 0)
+        assert stdout.getvalue() == b"first \r\nthird\r\n"
+        assert stderr.getvalue() == b"second  \r\n"
+        time.sleep(1)
+
+    def test_proc_discard_output(self, client):
+        arguments = "/c echo first && echo second 1>&2"
+        actual = client.run_executable("cmd.exe", arguments=arguments, stdout=None, stderr=None)
+        assert actual == (None, None, 0)
         time.sleep(1)
 
     def test_proc_with_exit_code(self, client):
