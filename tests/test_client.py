@@ -47,6 +47,9 @@ from pypsexec._paexec import (
     ProcessPriority,
     get_unique_id,
 )
+from pypsexec._pipe import (
+    InputPipe,
+)
 from pypsexec._scmr import (
     EnumServiceState,
     ServiceType,
@@ -336,11 +339,11 @@ class TestClient:
         monkeypatch.setattr("pypsexec._pipe.open_pipe", open_output_pipe)
         return main_pipe
 
-    @pytest.mark.parametrize("stdin", [None, b"input", lambda: iter([b"input1", b"input2"])])
+    @pytest.mark.parametrize("stdin", [None, b"input", io.BytesIO(b"input"), lambda: iter([b"input1", b"input2"])])
     def test_proc_stdin_closed_before_waiting_for_process(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None,
+        stdin: bytes | io.BytesIO | c.Callable[[], c.Iterable[bytes]] | None,
     ) -> None:
         client = Client("server", "username", "password")
         main_pipe = self._mock_run(monkeypatch, client)
@@ -349,6 +352,7 @@ class TestClient:
 
         manager = mock.MagicMock()
         manager.attach_mock(input_pipe.write, "stdin_write")
+        manager.attach_mock(input_pipe.write_from, "stdin_write")
         manager.attach_mock(input_pipe.close, "stdin_close")
         manager.attach_mock(main_pipe.read, "main_read")
 
@@ -359,6 +363,43 @@ class TestClient:
         # The first main_read is the PAExec settings ack, the second waits for the process to exit.
         assert calls.count("stdin_close") == 1
         assert calls[-2:] == ["stdin_close", "main_read"]
+
+    @pytest.mark.parametrize(
+        ("stdin", "expected"),
+        [
+            (b"input", [b"input"]),
+            (io.BytesIO(b"input"), [b"input"]),
+            (lambda: iter([b"input1", b"input2"]), [b"input1", b"input2"]),
+        ],
+    )
+    def test_proc_stdin_sent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stdin: bytes | io.BytesIO | c.Callable[[], c.Iterable[bytes]],
+        expected: list[bytes],
+    ) -> None:
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client)
+        written: list[bytes] = []
+        input_pipe = mock.MagicMock()
+        input_pipe.write.side_effect = written.append
+
+        def write_from(reader: io.BytesIO) -> None:
+            InputPipe.write_from(input_pipe, reader)
+
+        input_pipe.write_from.side_effect = write_from
+        monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock(return_value=input_pipe))
+        input_pipe.connection.max_write_size = 1024
+
+        client.run_executable("whoami", stdin=stdin)
+        assert written == expected
+        input_pipe.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("value", ["string", 1, object()])
+    def test_proc_stdin_invalid(self, value: object) -> None:
+        client = Client("server", "username", "password")
+        with pytest.raises(TypeError, match="stdin must be None, bytes, an object with a read\\(size\\) method"):
+            client.run_executable("whoami", stdin=value)  # pyright: ignore[reportArgumentType, reportCallIssue]
 
     def test_proc_stdin_closed_on_write_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = Client("server", "username", "password")
@@ -673,6 +714,14 @@ class TestClientFunctional:
         assert actual[0] == b"input1\ninput2\n"
         assert actual[1] == b""
         assert actual[2] == 0
+
+    def test_proc_with_stdin_reader(self, client: Client) -> None:
+        stdin = io.BytesIO(b"Write-Host input1\r\nWrite-Host input2\r\nexit 0\r\n")
+        actual = client.run_executable("powershell.exe", arguments="-", stdin=stdin)
+        assert actual[0] == b"input1\ninput2\n"
+        assert actual[1] == b""
+        assert actual[2] == 0
+        assert not stdin.closed
 
     def test_proc_reading_stdin_without_input(self, client: Client) -> None:
         # Would block until the timeout if stdin was not closed, the timeout is so the test fails instead of hanging.

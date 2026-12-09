@@ -23,6 +23,11 @@
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
 * The stdin pipe is now closed once all the `stdin` input has been sent, or straight away if there is none, so the process sees EOF instead of the pipe staying open until it exits
     * Fixes processes that read stdin hanging, like `powershell.exe` 2.0 on Windows Server 2008/2008 R2 or `powershell.exe -Command $input`
+* `run_executable()` now accepts an object with a `read(size)` method, like `io.BytesIO` or a binary file, for `stdin` to stream the input from
+    * The object is read until it returns `b""`, then the stdin pipe is closed so the process sees EOF
+    * `read1(size)` is used instead if the object has it so data is sent as soon as it is available
+    * The object is not closed
+    * An invalid `stdin` value now raises a `TypeError` before the process is started
 * Fixed sending large `stdin` input failing with `Request requires X credits but only Y credits are available`, the input is now split into writes that fit in the credits available on the connection
 * Added type annotations to the public API and a `py.typed` marker so type checkers use them
 
