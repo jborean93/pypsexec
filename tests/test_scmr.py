@@ -71,9 +71,6 @@ class TestService:
     def test_delete_then_create_uses_new_handle(self, service: Service, scmr: Mock) -> None:
         old_handle = service._handle
         new_handle = b"new-service-handle"
-        scmr.open_service_w.side_effect = SCMRException(
-            "ROpenServiceW", ScmrReturnValues.ERROR_SERVICE_DOES_NOT_EXIST, "ERROR_SERVICE_DOES_NOT_EXIST"
-        )
         scmr.create_service_w.return_value = (0, new_handle)
 
         service.delete()
@@ -90,7 +87,6 @@ class TestService:
             "control_service",
             "delete_service",
             "close_service_handle_w",
-            "open_service_w",
             "create_service_w",
             "start_service_w",
         ]
@@ -137,11 +133,87 @@ class TestService:
         scmr.delete_service.assert_called_once_with(old_handle)
         scmr.close_service_handle_w.assert_called_once_with(old_handle)
 
+    def test_delete_already_marked_for_delete(self, service: Service, scmr: Mock) -> None:
+        old_handle = service._handle
+        scmr.delete_service.side_effect = SCMRException(
+            "RDeleteService", ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE, "ERROR_SERVICE_MARKED_FOR_DELETE"
+        )
+
+        service.delete()
+
+        assert service._handle is None
+        scmr.close_service_handle_w.assert_called_once_with(old_handle)
+        scmr.open_service_w.assert_not_called()
+
+    def test_create_existing_service(self, service: Service, scmr: Mock) -> None:
+        service._handle = None
+        scmr.create_service_w.side_effect = SCMRException(
+            "RCreateServiceW", ScmrReturnValues.ERROR_SERVICE_EXISTS, "ERROR_SERVICE_EXISTS"
+        )
+        scmr.open_service_w.return_value = b"existing-handle"
+
+        service.create("C:\\Windows\\PAExec.exe -service")
+
+        assert service._handle == b"existing-handle"
+        scmr.create_service_w.assert_called_once()
+
+    def test_create_with_open_handle(self, service: Service, scmr: Mock) -> None:
+        service.create("C:\\Windows\\PAExec.exe -service")
+
+        assert service._handle == b"old-service-handle"
+        scmr.create_service_w.assert_not_called()
+
+    def test_create_waits_for_marked_for_delete(
+        self, service: Service, scmr: Mock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service._handle = None
+        sleeps: list[float] = []
+        monkeypatch.setattr("pypsexec._scmr.time.sleep", sleeps.append)
+        marked = SCMRException(
+            "RCreateServiceW", ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE, "ERROR_SERVICE_MARKED_FOR_DELETE"
+        )
+        scmr.create_service_w.side_effect = [marked, marked, (0, b"new-service-handle")]
+
+        service.create("C:\\Windows\\PAExec.exe -service")
+
+        assert service._handle == b"new-service-handle"
+        assert sleeps == [0.5, 0.5]
+        assert scmr.create_service_w.call_count == 3
+        scmr.open_service_w.assert_not_called()
+
+    def test_create_marked_for_delete_timeout(
+        self, service: Service, scmr: Mock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service._handle = None
+        now = iter([0.0, 5.0, 10.0])
+        monkeypatch.setattr("pypsexec._scmr.time.monotonic", lambda: next(now))
+        monkeypatch.setattr("pypsexec._scmr.time.sleep", Mock())
+        scmr.create_service_w.side_effect = SCMRException(
+            "RCreateServiceW", ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE, "ERROR_SERVICE_MARKED_FOR_DELETE"
+        )
+
+        with pytest.raises(PypsexecException, match="Timed out after 10 seconds waiting for service pypsexectest"):
+            service.create("C:\\Windows\\PAExec.exe -service", timeout=10)
+
+        assert service._handle is None
+        assert scmr.create_service_w.call_count == 2
+
+    def test_create_failure(self, service: Service, scmr: Mock) -> None:
+        service._handle = None
+        error = SCMRException("RCreateServiceW", ScmrReturnValues.ERROR_ACCESS_DENIED, "ERROR_ACCESS_DENIED")
+        scmr.create_service_w.side_effect = error
+
+        with pytest.raises(SCMRException) as exc:
+            service.create("C:\\Windows\\PAExec.exe -service")
+
+        assert exc.value is error
+        assert service._handle is None
+
     @pytest.mark.parametrize(
         "operation, function, return_code",
         [
             ("control_service", "RControlService", ScmrReturnValues.ERROR_SERVICE_CANNOT_ACCEPT_CTRL),
-            ("delete_service", "RDeleteService", ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE),
+            ("delete_service", "RDeleteService", ScmrReturnValues.ERROR_ACCESS_DENIED),
         ],
     )
     def test_delete_failure_keeps_handle_for_close(
@@ -370,6 +442,53 @@ class TestServiceFunctional:
                 service.delete()
             finally:
                 service.close()
+
+    def test_create_existing_service(self, session: Session) -> None:
+        self._create_dummy_stopped_service(session)
+        service = Service("pypsexectest", session)
+        service.open()
+        try:
+            # RCreateServiceW fails with ERROR_SERVICE_EXISTS, create() opens
+            # the existing service instead.
+            service.create("C:\\Windows\\PAExec.exe -service")
+            assert service._handle is not None
+
+            scmr = service._get_scmr()[0]
+            actual = scmr.query_service_status(service._handle)
+            assert actual.current_state == CurrentState.SERVICE_STOPPED
+        finally:
+            try:
+                service.delete()
+            finally:
+                service.close()
+
+    def test_create_service_marked_for_delete(self, session: Session) -> None:
+        self._create_dummy_stopped_service(session)
+        holder = Service("pypsexectest", session)
+        deleter = Service("pypsexectest", session)
+        holder.open()
+        deleter.open()
+        try:
+            # holder keeps a handle open so the service stays marked for
+            # deletion after deleter has deleted it.
+            holder._open_service()
+            deleter.delete()
+
+            with pytest.raises(PypsexecException, match="Timed out after 1 seconds"):
+                deleter.create("C:\\Windows\\PAExec.exe -service", timeout=1)
+
+            # Deleting a service already marked for deletion is not an error,
+            # closing the last handle lets the SCM remove it so it can be
+            # created again.
+            holder.delete()
+            deleter.create("C:\\Windows\\PAExec.exe -service")
+            assert deleter._handle is not None
+        finally:
+            try:
+                deleter.delete()
+            finally:
+                holder.close()
+                deleter.close()
 
     def test_open_service_with_invalid_name(self, session: Session) -> None:
         service = Service(b"\x00 a service".decode("utf-8"), session)

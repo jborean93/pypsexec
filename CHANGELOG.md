@@ -21,6 +21,8 @@
     * Passing a `pypsexec.pipe.OutputPipe` class is deprecated and will be removed in a future version
     * Errors raised while reading or handling the output are now raised by `run_executable()` instead of being lost in the background thread
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
+* `remove_service()` and `cleanup()` no longer fail with `ERROR_SERVICE_MARKED_FOR_DELETE` when the service has already been deleted, like by `cleanup()` on another client
+* `create_service()` now waits up to 30 seconds for an existing service with the same name that is marked for deletion to be removed, instead of reusing it
 * The stdin pipe is now closed once all the `stdin` input has been sent, or straight away if there is none, so the process sees EOF instead of the pipe staying open until it exits
     * Fixes processes that read stdin hanging, like `powershell.exe` 2.0 on Windows Server 2008/2008 R2 or `powershell.exe -Command $input`
 * `run_executable()` now accepts an object with a `read(size)` method, like `io.BytesIO` or a binary file, for `stdin` to stream the input from
