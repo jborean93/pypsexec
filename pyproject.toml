@@ -34,6 +34,7 @@ homepage = "https://github.com/jborean93/pypsexec"
 
 [dependency-groups]
 dev = [
+    "basedpyright >= 1.40.2",
     "pytest",
     "pytest-cov",
     "pytest-mock",
@@ -42,6 +43,23 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pypsexec = ["py.typed"]
+
+[tool.basedpyright]
+include = ["src", "tests"]
+pythonVersion = "3.11"
+reportAny = false
+# typing.override is 3.12+, and the 3.11 floor would need typing_extensions for it.
+reportImplicitOverride = false
+# smbprotocol has no type information, its types are inferred from the source.
+reportMissingTypeStubs = false
+reportPrivateUsage = false
+reportUnannotatedClassAttribute = false
+reportUnknownArgumentType = false
+reportUnknownMemberType = false
+reportUnusedCallResult = false
 
 [tool.ruff]
 line-length = 120

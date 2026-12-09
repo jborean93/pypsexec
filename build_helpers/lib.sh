@@ -65,6 +65,7 @@ lib::sanity::run() {
 
     uv run --no-sync ruff check .
     uv run --no-sync ruff format . --check
+    uv run --no-sync basedpyright --warnings
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"

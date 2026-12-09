@@ -1,6 +1,9 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
+import collections.abc as c
 import os
 import pkgutil
 import uuid
@@ -54,15 +57,18 @@ SERVICE_STATUS = (
 
 class TestService:
     @pytest.fixture
-    def service(self):
-        service = Service("pypsexectest", None)
-        service._scmr = Mock(spec=SCMRApi)
+    def scmr(self) -> Mock:
+        return Mock(spec=SCMRApi)
+
+    @pytest.fixture
+    def service(self, scmr: Mock) -> Service:
+        service = Service("pypsexectest", Mock(spec=Session))
+        service._scmr = scmr
         service._scmr_handle = b"manager-handle"
         service._handle = b"old-service-handle"
         return service
 
-    def test_delete_then_create_uses_new_handle(self, service):
-        scmr = service._scmr
+    def test_delete_then_create_uses_new_handle(self, service: Service, scmr: Mock) -> None:
         old_handle = service._handle
         new_handle = b"new-service-handle"
         scmr.open_service_w.side_effect = SCMRException(
@@ -89,8 +95,7 @@ class TestService:
             "start_service_w",
         ]
 
-    def test_delete_preserves_manager_connection(self, service):
-        scmr = service._scmr
+    def test_delete_preserves_manager_connection(self, service: Service, scmr: Mock) -> None:
         manager_handle = service._scmr_handle
         old_handle = service._handle
 
@@ -107,8 +112,7 @@ class TestService:
         assert scmr.close_service_handle_w.call_args_list == [call(old_handle), call(manager_handle)]
         scmr.close.assert_called_once_with()
 
-    def test_delete_missing_service(self, service):
-        scmr = service._scmr
+    def test_delete_missing_service(self, service: Service, scmr: Mock) -> None:
         service._handle = None
         scmr.open_service_w.side_effect = SCMRException(
             "ROpenServiceW", ScmrReturnValues.ERROR_SERVICE_DOES_NOT_EXIST, "ERROR_SERVICE_DOES_NOT_EXIST"
@@ -121,8 +125,7 @@ class TestService:
         scmr.delete_service.assert_not_called()
         scmr.close_service_handle_w.assert_not_called()
 
-    def test_delete_stopped_service(self, service):
-        scmr = service._scmr
+    def test_delete_stopped_service(self, service: Service, scmr: Mock) -> None:
         old_handle = service._handle
         scmr.control_service.side_effect = SCMRException(
             "RControlService", ScmrReturnValues.ERROR_SERVICE_NOT_ACTIVE, "ERROR_SERVICE_NOT_ACTIVE"
@@ -141,8 +144,9 @@ class TestService:
             ("delete_service", "RDeleteService", ScmrReturnValues.ERROR_SERVICE_MARKED_FOR_DELETE),
         ],
     )
-    def test_delete_failure_keeps_handle_for_close(self, service, operation, function, return_code):
-        scmr = service._scmr
+    def test_delete_failure_keeps_handle_for_close(
+        self, service: Service, scmr: Mock, operation: str, function: str, return_code: int
+    ) -> None:
         old_handle = service._handle
         error = SCMRException(function, return_code, "ERROR_TEST")
         getattr(scmr, operation).side_effect = error
@@ -161,7 +165,7 @@ class TestService:
 
 
 class TestServiceStatus:
-    def test_create_message(self):
+    def test_create_message(self) -> None:
         message = ServiceStatus(
             service_type=ServiceType.SERVICE_WIN32_OWN_PROCESS,
             current_state=CurrentState.SERVICE_RUNNING,
@@ -175,7 +179,7 @@ class TestServiceStatus:
         assert len(actual) == 28
         assert actual == SERVICE_STATUS
 
-    def test_unpack_status(self):
+    def test_unpack_status(self) -> None:
         actual = ServiceStatus.unpack(SERVICE_STATUS)
         assert actual.service_type == ServiceType.SERVICE_WIN32_OWN_PROCESS
         assert actual.current_state == CurrentState.SERVICE_RUNNING
@@ -185,7 +189,7 @@ class TestServiceStatus:
         assert actual.check_point == 2
         assert actual.wait_hint == 3
 
-    def test_unpack_unknown_flags(self):
+    def test_unpack_unknown_flags(self) -> None:
         # Unknown flag bits are preserved rather than raising an error.
         data = b"\x10\x10\x00\x00" + SERVICE_STATUS[4:8] + b"\x01\x80\x00\x00" + SERVICE_STATUS[12:]
         actual = ServiceStatus.unpack(data)
@@ -195,7 +199,7 @@ class TestServiceStatus:
 
 
 class TestSCMRApi:
-    def test_parse_pdu_fine(self):
+    def test_parse_pdu_fine(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -204,7 +208,7 @@ class TestSCMRApi:
         actual = api._parse_pdu(response_pdu.pack(), 10)
         assert actual == expected
 
-    def test_parse_pdu_failure(self):
+    def test_parse_pdu_failure(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -213,7 +217,7 @@ class TestSCMRApi:
             api._parse_pdu(fault_pdu.pack(), 10)
         assert "Expecting ResponsePDU for opnum 10 response but got: FaultPDU" in str(exc.value)
 
-    def test_parse_error(self):
+    def test_parse_error(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -221,7 +225,7 @@ class TestSCMRApi:
             api._parse_error(5, "function_name")
         assert str(exc.value) == "Exception calling function_name. Code: 5, Msg: ERROR_ACCESS_DENIED"
 
-    def test_parse_error_unknown(self):
+    def test_parse_error_unknown(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -229,7 +233,7 @@ class TestSCMRApi:
             api._parse_error(999, "function_name")
         assert str(exc.value) == "Exception calling function_name. Code: 999, Msg: ERROR_UNKNOWN"
 
-    def test_marshal_string_none(self):
+    def test_marshal_string_none(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -238,7 +242,7 @@ class TestSCMRApi:
         actual = api._marshal_string(None)
         assert actual == expected
 
-    def test_marshal_string(self):
+    def test_marshal_string(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -247,7 +251,7 @@ class TestSCMRApi:
         actual = api._marshal_string("hi")
         assert actual == expected
 
-    def test_marshal_string_no_padding(self):
+    def test_marshal_string_no_padding(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -256,7 +260,7 @@ class TestSCMRApi:
         actual = api._marshal_string("h")
         assert actual == expected
 
-    def test_marshal_string_as_referent(self):
+    def test_marshal_string_as_referent(self) -> None:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
@@ -269,7 +273,7 @@ class TestSCMRApi:
 class TestServiceFunctional:
     @pytest.fixture(scope="class")
     @classmethod
-    def session(cls):
+    def session(cls) -> c.Iterator[Session]:
         server = os.environ.get("PYPSEXEC_SERVER", None)
         username = os.environ.get("PYPSEXEC_USERNAME", None)
         password = os.environ.get("PYPSEXEC_PASSWORD", None)
@@ -293,7 +297,9 @@ class TestServiceFunctional:
                     CreateDisposition.FILE_OVERWRITE_IF,
                     CreateOptions.FILE_NON_DIRECTORY_FILE,
                 )
-                paexec_file.write(pkgutil.get_data("pypsexec", "paexec.exe"), 0)
+                paexec_data = pkgutil.get_data("pypsexec", "paexec.exe")
+                assert paexec_data is not None
+                paexec_file.write(paexec_data, 0)
                 paexec_file.close(get_attributes=False)
 
                 yield session
@@ -311,19 +317,18 @@ class TestServiceFunctional:
 
         else:
             pytest.skip(
-                "PYPSEXEC_SERVER, PYPSEXEC_USERNAME, PYPSEXEC_PASSWORD"
-                " environment variables were not set. Integration "
-                "tests will be skipped"
+                "PYPSEXEC_SERVER, PYPSEXEC_USERNAME, PYPSEXEC_PASSWORD environment variables were not set. "
+                + "Integration tests will be skipped"
             )
 
-    def _create_dummy_stopped_service(self, session):
+    def _create_dummy_stopped_service(self, session: Session) -> Service:
         service = Service("pypsexectest", session)
         service.open()
         service.create("C:\\Windows\\PAExec.exe -service")
         service.close()
         return service
 
-    def test_open_service_missing(self, session):
+    def test_open_service_missing(self, session: Session) -> None:
         service = Service("missing-service", session)
         service.open()
         assert service._handle is None
@@ -337,7 +342,7 @@ class TestServiceFunctional:
         assert str(exc.value) == "Cannot stop service missing-service as it does not exist"
         service.close()
 
-    def test_open_service_existing(self, session):
+    def test_open_service_existing(self, session: Session) -> None:
         service = self._create_dummy_stopped_service(session)
         try:
             service.open()
@@ -347,7 +352,7 @@ class TestServiceFunctional:
             service.delete()
             service.close()
 
-    def test_delete_then_recreate_service(self, session):
+    def test_delete_then_recreate_service(self, session: Session) -> None:
         service = self._create_dummy_stopped_service(session)
         try:
             service.open()
@@ -357,7 +362,8 @@ class TestServiceFunctional:
             service.create("C:\\Windows\\PAExec.exe -service")
             assert service._handle is not None
             service.start()
-            actual = service._scmr.query_service_status(service._handle)
+            scmr = service._get_scmr()[0]
+            actual = scmr.query_service_status(service._handle)
             assert actual.current_state == CurrentState.SERVICE_RUNNING
         finally:
             try:
@@ -365,7 +371,7 @@ class TestServiceFunctional:
             finally:
                 service.close()
 
-    def test_open_service_with_invalid_name(self, session):
+    def test_open_service_with_invalid_name(self, session: Session) -> None:
         service = Service(b"\x00 a service".decode("utf-8"), session)
         service.open()
         with pytest.raises(SCMRException) as exc:
@@ -373,7 +379,7 @@ class TestServiceFunctional:
         service.close()
         assert str(exc.value) == "Exception calling ROpenServiceW. Code: 123, Msg: ERROR_INVALID_NAME"
 
-    def test_start_an_already_started_service(self, session):
+    def test_start_an_already_started_service(self, session: Session) -> None:
         service = self._create_dummy_stopped_service(session)
         service.open()
 
@@ -384,10 +390,10 @@ class TestServiceFunctional:
             service.delete()
             service.close()
 
-    def test_manage_dummy_service(self, session):
+    def test_manage_dummy_service(self, session: Session) -> None:
         service = self._create_dummy_stopped_service(session)
         service.open()
-        scmr = service._scmr
+        scmr = service._get_scmr()[0]
 
         try:
             # test multiple calls to open
@@ -398,6 +404,7 @@ class TestServiceFunctional:
 
             # start the test baseline as a stopped service
             service.stop()
+            assert service._handle is not None
             actual = scmr.query_service_status(service._handle)
             assert actual.current_state == CurrentState.SERVICE_STOPPED
 
@@ -424,18 +431,17 @@ class TestServiceFunctional:
             service.delete()
             service.close()
 
-    def test_enumerate_services(self, session):
+    def test_enumerate_services(self, session: Session) -> None:
         scmr = SCMRApi(session)
         scmr.open()
+        scmr_handle = scmr.open_sc_manager_w(
+            session.connection.server_name,
+            None,
+            DesiredAccess.SC_MANAGER_CONNECT
+            | DesiredAccess.SC_MANAGER_CREATE_SERVICE
+            | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
+        )
         try:
-            scmr_handle = scmr.open_sc_manager_w(
-                session.connection.server_name,
-                None,
-                DesiredAccess.SC_MANAGER_CONNECT
-                | DesiredAccess.SC_MANAGER_CREATE_SERVICE
-                | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
-            )
-
             types = (
                 ServiceType.SERVICE_INTERACTIVE_PROCESS
                 | ServiceType.SERVICE_KERNEL_DRIVER
@@ -450,22 +456,20 @@ class TestServiceFunctional:
             assert isinstance(actual[0]["service_name"], str)
             assert isinstance(actual[0]["service_status"], ServiceStatus)
         finally:
-            if scmr_handle:
-                scmr.close_service_handle_w(scmr_handle)
+            scmr.close_service_handle_w(scmr_handle)
             scmr.close()
 
-    def test_enumerate_services_small_buffer(self, session):
+    def test_enumerate_services_small_buffer(self, session: Session) -> None:
         scmr = SCMRApi(session)
         scmr.open()
+        scmr_handle = scmr.open_sc_manager_w(
+            session.connection.server_name,
+            None,
+            DesiredAccess.SC_MANAGER_CONNECT
+            | DesiredAccess.SC_MANAGER_CREATE_SERVICE
+            | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
+        )
         try:
-            scmr_handle = scmr.open_sc_manager_w(
-                session.connection.server_name,
-                None,
-                DesiredAccess.SC_MANAGER_CONNECT
-                | DesiredAccess.SC_MANAGER_CREATE_SERVICE
-                | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
-            )
-
             actual = scmr.enum_services_status_w(
                 scmr_handle, ServiceType.SERVICE_INTERACTIVE_PROCESS, EnumServiceState.SERVICE_STATE_ALL
             )
@@ -474,6 +478,5 @@ class TestServiceFunctional:
             assert isinstance(actual[0]["service_name"], str)
             assert isinstance(actual[0]["service_status"], ServiceStatus)
         finally:
-            if scmr_handle:
-                scmr.close_service_handle_w(scmr_handle)
+            scmr.close_service_handle_w(scmr_handle)
             scmr.close()
