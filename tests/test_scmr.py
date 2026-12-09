@@ -31,7 +31,6 @@ from pypsexec.exceptions import (
     SCMRException,
 )
 from pypsexec.rpc import (
-    DataRepresentationFormat,
     FaultPDU,
     ResponsePDU,
 )
@@ -46,51 +45,43 @@ from pypsexec.scmr import (
     ServiceType,
 )
 
+SERVICE_STATUS = (
+    b"\x10\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00"
+)
+
 
 class TestServiceStatus:
     def test_create_message(self):
-        message = ServiceStatus()
-        message["service_type"] = ServiceType.SERVICE_WIN32_OWN_PROCESS
-        message["current_state"] = CurrentState.SERVICE_RUNNING
-        message["controls_accepted"] = ControlsAccepted.SERVICE_ACCEPT_STOP
-        message["win32_exit_code"] = 0
-        message["service_specified_exit_code"] = 1
-        message["check_point"] = 2
-        message["wait_hint"] = 3
-        expected = (
-            b"\x10\x00\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x03\x00\x00\x00"
+        message = ServiceStatus(
+            service_type=ServiceType.SERVICE_WIN32_OWN_PROCESS,
+            current_state=CurrentState.SERVICE_RUNNING,
+            controls_accepted=ControlsAccepted.SERVICE_ACCEPT_STOP,
+            win32_exit_code=0,
+            service_specified_exit_code=1,
+            check_point=2,
+            wait_hint=3,
         )
         actual = message.pack()
-        assert len(message) == 28
-        assert actual == expected
+        assert len(actual) == 28
+        assert actual == SERVICE_STATUS
 
     def test_unpack_status(self):
-        actual = ServiceStatus()
-        data = (
-            b"\x10\x00\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x02\x00\x00\x00"
-            b"\x03\x00\x00\x00"
-        )
-        data = actual.unpack(data)
-        assert len(actual) == 28
-        assert data == b""
-        assert actual["service_type"].get_value() == ServiceType.SERVICE_WIN32_OWN_PROCESS
-        assert actual["current_state"].get_value() == CurrentState.SERVICE_RUNNING
-        assert actual["controls_accepted"].get_value() == ControlsAccepted.SERVICE_ACCEPT_STOP
-        assert actual["win32_exit_code"].get_value() == 0
-        assert actual["service_specified_exit_code"].get_value() == 1
-        assert actual["check_point"].get_value() == 2
-        assert actual["wait_hint"].get_value() == 3
+        actual = ServiceStatus.unpack(SERVICE_STATUS)
+        assert actual.service_type == ServiceType.SERVICE_WIN32_OWN_PROCESS
+        assert actual.current_state == CurrentState.SERVICE_RUNNING
+        assert actual.controls_accepted == ControlsAccepted.SERVICE_ACCEPT_STOP
+        assert actual.win32_exit_code == 0
+        assert actual.service_specified_exit_code == 1
+        assert actual.check_point == 2
+        assert actual.wait_hint == 3
+
+    def test_unpack_unknown_flags(self):
+        # Unknown flag bits are preserved rather than raising an error.
+        data = b"\x10\x10\x00\x00" + SERVICE_STATUS[4:8] + b"\x01\x80\x00\x00" + SERVICE_STATUS[12:]
+        actual = ServiceStatus.unpack(data)
+        assert actual.service_type == 0x1010
+        assert actual.controls_accepted == 0x8001
+        assert actual.pack() == data
 
 
 class TestSCMRApi:
@@ -98,9 +89,7 @@ class TestSCMRApi:
         connection = Connection(uuid.uuid4(), "server", 445)
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
-        response_pdu = ResponsePDU()
-        response_pdu["packed_drep"] = DataRepresentationFormat()
-        response_pdu["stub_data"] = b"\x01\x02\x03\x04"
+        response_pdu = ResponsePDU(stub_data=b"\x01\x02\x03\x04")
         expected = b"\x01\x02\x03\x04"
         actual = api._parse_pdu(response_pdu.pack(), 10)
         assert actual == expected
@@ -110,7 +99,6 @@ class TestSCMRApi:
         session = Session(connection, "user", "password")
         api = SCMRApi(session)
         fault_pdu = FaultPDU()
-        fault_pdu["packed_drep"] = DataRepresentationFormat()
         with pytest.raises(PDUException) as exc:
             api._parse_pdu(fault_pdu.pack(), 10)
         assert "Expecting ResponsePDU for opnum 10 response but got: FaultPDU" in str(exc.value)
@@ -170,7 +158,8 @@ class TestSCMRApi:
 
 class TestServiceFunctional:
     @pytest.fixture(scope="class")
-    def session(self):
+    @classmethod
+    def session(cls):
         server = os.environ.get("PYPSEXEC_SERVER", None)
         username = os.environ.get("PYPSEXEC_USERNAME", None)
         password = os.environ.get("PYPSEXEC_PASSWORD", None)
@@ -282,27 +271,27 @@ class TestServiceFunctional:
             # start the test baseline as a stopped service
             service.stop()
             actual = scmr.query_service_status(service._handle)
-            assert actual["current_state"].get_value() == CurrentState.SERVICE_STOPPED
+            assert actual.current_state == CurrentState.SERVICE_STOPPED
 
             # stop a stopped service
             service.stop()
             actual = scmr.query_service_status(service._handle)
-            assert actual["current_state"].get_value() == CurrentState.SERVICE_STOPPED
+            assert actual.current_state == CurrentState.SERVICE_STOPPED
 
             # start a stopped service
             service.start()
             actual = scmr.query_service_status(service._handle)
-            assert actual["current_state"].get_value() == CurrentState.SERVICE_RUNNING
+            assert actual.current_state == CurrentState.SERVICE_RUNNING
 
             # start a started service
             service.start()
             actual = scmr.query_service_status(service._handle)
-            assert actual["current_state"].get_value() == CurrentState.SERVICE_RUNNING
+            assert actual.current_state == CurrentState.SERVICE_RUNNING
 
             # stop a started service
             service.stop()
             actual = scmr.query_service_status(service._handle)
-            assert actual["current_state"].get_value() == CurrentState.SERVICE_STOPPED
+            assert actual.current_state == CurrentState.SERVICE_STOPPED
         finally:
             service.delete()
             service.close()

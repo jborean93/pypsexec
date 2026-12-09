@@ -304,29 +304,27 @@ class Client:
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
 
-        settings = PAExecSettingsBuffer()
-        settings["processors"] = processors if processors else []
-        settings["asynchronous"] = asynchronous
-        settings["dont_load_profile"] = not load_profile
-        settings["interactive_session"] = interactive_session
-        settings["interactive"] = interactive
-        settings["run_elevated"] = run_elevated
-        settings["run_limited"] = run_limited
-        settings["username"] = self._encode_string(username)
-        settings["password"] = self._encode_string(password)
-        settings["use_system_account"] = use_system_account
-        settings["working_dir"] = self._encode_string(working_dir)
-        settings["show_ui_on_win_logon"] = show_ui_on_win_logon
-        settings["priority"] = priority
-        settings["executable"] = self._encode_string(executable)
-        settings["arguments"] = self._encode_string(arguments)
-        settings["remote_log_path"] = self._encode_string(remote_log_path)
-        settings["timeout_seconds"] = timeout_seconds
-        settings["disable_file_redirection"] = not wow64
-
-        input_data = PAExecSettingsMsg()
-        input_data["unique_id"] = self._unique_id
-        input_data["buffer"] = settings
+        settings = PAExecSettingsBuffer(
+            processors=tuple(processors) if processors else (),
+            asynchronous=asynchronous,
+            dont_load_profile=not load_profile,
+            interactive_session=interactive_session,
+            interactive=interactive,
+            run_elevated=run_elevated,
+            run_limited=run_limited,
+            username=username or "",
+            password=password or "",
+            use_system_account=use_system_account,
+            working_dir=working_dir or "",
+            show_ui_on_win_logon=show_ui_on_win_logon,
+            priority=priority,
+            executable=executable,
+            arguments=arguments or "",
+            remote_log_path=remote_log_path or "",
+            timeout_seconds=timeout_seconds,
+            disable_file_redirection=not wow64,
+        )
+        input_data = PAExecSettingsMsg(unique_id=self._unique_id, buffer=settings)
 
         # write the settings to the main PAExec pipe
         pipe_access_mask = (
@@ -359,20 +357,17 @@ class Client:
 
         log.info("Reading PAExecMsg from the PAExec pipe")
         settings_resp_raw = main_pipe.read(0, 1024)
-        settings_resp = PAExecMsg()
-        settings_resp.unpack(settings_resp_raw)
+        settings_resp = PAExecMsg.unpack(settings_resp_raw)
         log.debug(str(settings_resp))
         settings_resp.check_resp()
 
         # start the process now
-        start_msg = PAExecMsg()
-        start_msg["msg_id"] = PAExecMsgId.MSGID_START_APP
-        start_msg["unique_id"] = self._unique_id
-        start_msg["buffer"] = PAExecStartBuffer()
-        start_buffer = PAExecStartBuffer()
-        start_buffer["process_id"] = self.pid
-        start_buffer["comp_name"] = self.current_host.encode("utf-16-le")
-        start_msg["buffer"] = start_buffer
+        start_buffer = PAExecStartBuffer(process_id=self.pid, comp_name=self.current_host)
+        start_msg = PAExecMsg(
+            msg_id=PAExecMsgId.MSGID_START_APP,
+            unique_id=self._unique_id,
+            buffer=start_buffer.pack(),
+        )
 
         log.info("Writing PAExecMsg with PAExecStartBuffer to start the remote process")
         log.debug(str(start_msg))
@@ -436,22 +431,17 @@ class Client:
         smb_tree.disconnect()
 
         log.info("Unpacking PAExecMsg data from process result")
-        exe_result = PAExecMsg()
-        exe_result.unpack(exe_result_raw)
+        exe_result = PAExecMsg.unpack(exe_result_raw)
         log.debug(str(exe_result))
         exe_result.check_resp()
         log.debug("Unpacking PAExecReturnBuffer from main PAExecMsg")
-        rc = PAExecReturnBuffer()
-        rc.unpack(exe_result["buffer"].get_value())
+        rc = PAExecReturnBuffer.unpack(exe_result.buffer)
         log.debug(str(rc))
 
-        return_code = rc["return_code"].get_value()
+        return_code = rc.return_code
         log.info("Process finished with exit code: %d" % return_code)
         log.debug("RC: %d" % return_code)
         return stdout_out, stderr_bytes, return_code
-
-    def _encode_string(self, string):
-        return string.encode("utf-16-le") if string else None
 
     def _empty_queue(self, queue):
         data = b""

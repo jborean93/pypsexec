@@ -30,17 +30,148 @@ from pypsexec.rpc import (
     parse_pdu,
 )
 
+UUID_FF = uuid.UUID(bytes=b"\xff" * 16)
+UUID_EE = uuid.UUID(bytes=b"\xee" * 16)
+UUID_DD = uuid.UUID(bytes=b"\xdd" * 16)
+DREP = b"\x10\x00\x00\x00"
+BIND_NAK = b"\x05\x00\x0d\x00\x10\x00\x00\x00\x15\x00\x00\x00\x04\x00\x00\x00\x02\x00\x01\x05\x00"
+SYNTAX = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00"
+RESULT = b"\x00\x00\x00\x00" + SYNTAX
+
+CONTEXT_ELEMENT = (
+    b"\x04\x00"
+    b"\x02"
+    b"\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x00\x00\x00\x00"
+    b"\xee\xee\xee\xee\xee\xee\xee\xee"
+    b"\xee\xee\xee\xee\xee\xee\xee\xee"
+    b"\x00\x00\x00\x00"
+    b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
+    b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
+    b"\x00\x00\x00\x00"
+)
+
+BIND = (
+    b"\x05"
+    b"\x00"
+    b"\x0b"
+    b"\x40"
+    b"\x10"
+    b"\x00"
+    b"\x00"
+    b"\x00"
+    b"\x48\x00"
+    b"\x00\x00"
+    b"\x04\x00\x00\x00"
+    b"\xb8\x10"
+    b"\xb8\x10"
+    b"\x02\x00\x00\x00"
+    b"\x01"
+    b"\x00"
+    b"\x00\x00"
+    b"\x01"
+    b"\x00"
+    b"\x01"
+    b"\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x00\x00\x00\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x00\x00\x00\x00"
+)
+
+BIND_ACK = (
+    b"\x05"
+    b"\x00"
+    b"\x0c"
+    b"\x00"
+    b"\x10\x00\x00\x00"
+    b"\x5c\x00"
+    b"\x00\x00"
+    b"\x04\x00\x00\x00"
+    b"\xb8\x10"
+    b"\xb8\x10"
+    b"\x02\x00\x00\x00"
+    b"\x0d\x00"
+    b"\x5c\x70\x69\x70\x65\x5c\x6e\x74"
+    b"\x73\x76\x63\x73\x00"
+    b"\x00"
+    b"\x02"
+    b"\x00"
+    b"\x00\x00"
+    b"\x00\x00"
+    b"\x00\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x02\x00\x00\x00"
+    b"\x03\x00"
+    b"\x03\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x02\x00\x00\x00"
+)
+
+FAULT = (
+    b"\x05\x00\x03\x22\x10\x00\x00\x00\x1c\x00\x00\x00\x01\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x1c"
+)
+
+REQUEST = (
+    b"\x05\x00\x00\x00\x10\x00\x00\x00\x1c\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x0a\x00\x01\x02\x03\x04"
+)
+
+RESPONSE = (
+    b"\x05\x00\x02\x00\x10\x00\x00\x00\x1c\x00\x00\x00\x04\x00\x00\x00\x08\x00\x00\x00\x0c\x00\x01\x00\x01\x02\x03\x04"
+)
+
+REQUEST_WITH_OBJECT = (
+    b"\x05"
+    b"\x00"
+    b"\x00"
+    b"\x80"
+    b"\x10\x00\x00\x00"
+    b"\x2c\x00"
+    b"\x00\x00"
+    b"\x04\x00\x00\x00"
+    b"\x00\x00\x00\x00"
+    b"\x01\x00"
+    b"\x0a\x00"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    b"\x01\x02\x03\x04"
+)
+
+
+def _bind_ack():
+    syntax = SyntaxIdElement(uuid=UUID_FF, version=2)
+    return BindAckPDU(
+        call_id=4,
+        max_xmit_frag=4280,
+        max_recv_frag=4280,
+        assoc_group_id=2,
+        sec_addr=b"\x5c\x70\x69\x70\x65\x5c\x6e\x74\x73\x76\x63\x73\x00",
+        results=(
+            Result(
+                result=ContextResult.ACCEPTANCE,
+                reason=ResultReason.REASON_NOT_SPECIFIED,
+                transfer_syntax=syntax,
+            ),
+            Result(
+                result=ContextResult.NEGOTIATE_ACK,
+                reason=ResultReason.LOCAL_LIMIT_EXCEEDED,
+                transfer_syntax=syntax,
+            ),
+        ),
+    )
+
 
 def test_parse_pdu_known():
-    message = BindNakPDU()
-    message["packed_drep"] = DataRepresentationFormat()
-    message["call_id"] = 4
-    message["provider_reject_reason"] = BindNakReason.LOCAL_LIMIT_EXCEEDED
-    message["p_protocols"] = [5]
-    data = message.pack()
-    actual = parse_pdu(data)
+    message = BindNakPDU(call_id=4, provider_reject_reason=BindNakReason.LOCAL_LIMIT_EXCEEDED, p_protocols=(5,))
+    actual = parse_pdu(message.pack())
     assert isinstance(actual, BindNakPDU)
-    assert len(actual) == 21
+    assert actual == message
 
 
 def test_parse_pdu_unknown():
@@ -50,651 +181,281 @@ def test_parse_pdu_unknown():
     assert str(exc.value) == "Cannot parse PDU of type 153"
 
 
+def test_unpack_wrong_ptype():
+    with pytest.raises(PDUException) as exc:
+        RequestPDU.unpack(BIND_NAK)
+    assert str(exc.value) == "Expecting PDU of type REQUEST but got 13"
+
+
 class TestDataRepresentationFormat:
     def test_create_message(self):
-        message = DataRepresentationFormat()
-        message["floating_point"] = FloatingPointRepresentation.IEEE
-        expected = b"\x10\x00\x00\x00"
+        message = DataRepresentationFormat(floating_point=FloatingPointRepresentation.IEEE)
         actual = message.pack()
-        assert len(message) == 4
-        assert actual == expected
+        assert len(actual) == 4
+        assert actual == DREP
 
     def test_parse_message(self):
-        actual = DataRepresentationFormat()
-        data = b"\x10\x00\x00\x00"
-        data = actual.unpack(data)
-        assert len(actual) == 4
-        assert data == b""
-        assert actual["integer_character"].get_value() == IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN
-        assert actual["floating_point"].get_value() == FloatingPointRepresentation.IEEE
-        assert actual["reserved1"].get_value() == 0
-        assert actual["reserved2"].get_value() == 0
+        actual = DataRepresentationFormat.unpack(DREP)
+        assert actual.integer_character == IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN
+        assert actual.floating_point == FloatingPointRepresentation.IEEE
 
 
 class TestSyntaxIdElement:
     def test_create_message(self):
-        message = SyntaxIdElement()
-        message["uuid"] = uuid.UUID(bytes=b"\xff" * 16)
-        message["version"] = 2
-        expected = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00"
+        message = SyntaxIdElement(uuid=UUID_FF, version=2)
         actual = message.pack()
-        assert len(message) == 20
-        assert actual == expected
+        assert len(actual) == 20
+        assert actual == SYNTAX
 
     def test_parse_message(self):
-        actual = SyntaxIdElement()
-        data = b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00"
-        data = actual.unpack(data)
-        assert len(actual) == 20
-        assert data == b""
-        assert actual["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert actual["version"].get_value() == 2
+        actual = SyntaxIdElement.unpack(SYNTAX)
+        assert actual.uuid == UUID_FF
+        assert actual.version == 2
+
+    def test_uuid_ndr_encoding(self):
+        # UUIDs are encoded in the NDR little endian form
+        message = SyntaxIdElement(uuid=uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860"), version=2)
+        assert message.pack() == b"\x04\x5d\x88\x8a\xeb\x1c\xc9\x11\x9f\xe8\x08\x00\x2b\x10\x48\x60\x02\x00\x00\x00"
+        assert SyntaxIdElement.unpack(message.pack()) == message
 
 
 class TestContextElement:
     def test_create_message(self):
-        message = ContextElement()
-        message["context_id"] = 4
-        syntax1 = SyntaxIdElement()
-        syntax1["uuid"] = uuid.UUID(bytes=b"\xff" * 16)
-        syntax2 = SyntaxIdElement()
-        syntax2["uuid"] = uuid.UUID(bytes=b"\xee" * 16)
-        syntax3 = SyntaxIdElement()
-        syntax3["uuid"] = uuid.UUID(bytes=b"\xdd" * 16)
-        message["abstract_syntax"] = syntax1
-        message["transfer_syntaxes"] = [syntax2, syntax3]
-        expected = (
-            b"\x04\x00"
-            b"\x02"
-            b"\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
-            b"\xee\xee\xee\xee\xee\xee\xee\xee"
-            b"\xee\xee\xee\xee\xee\xee\xee\xee"
-            b"\x00\x00\x00\x00"
-            b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
-            b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
-            b"\x00\x00\x00\x00"
+        message = ContextElement(
+            context_id=4,
+            abstract_syntax=SyntaxIdElement(uuid=UUID_FF),
+            transfer_syntaxes=(SyntaxIdElement(uuid=UUID_EE), SyntaxIdElement(uuid=UUID_DD)),
         )
         actual = message.pack()
-        assert len(message) == 64
-        assert actual == expected
+        assert len(actual) == 64
+        assert actual == CONTEXT_ELEMENT
 
     def test_parse_message(self):
-        actual = ContextElement()
-        data = (
-            b"\x04\x00"
-            b"\x02"
-            b"\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
-            b"\xee\xee\xee\xee\xee\xee\xee\xee"
-            b"\xee\xee\xee\xee\xee\xee\xee\xee"
-            b"\x00\x00\x00\x00"
-            b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
-            b"\xdd\xdd\xdd\xdd\xdd\xdd\xdd\xdd"
-            b"\x00\x00\x00\x00"
+        actual = ContextElement.unpack(CONTEXT_ELEMENT)
+        assert actual.context_id == 4
+        assert actual.abstract_syntax == SyntaxIdElement(uuid=UUID_FF, version=0)
+        assert actual.transfer_syntaxes == (
+            SyntaxIdElement(uuid=UUID_EE, version=0),
+            SyntaxIdElement(uuid=UUID_DD, version=0),
         )
-        data = actual.unpack(data)
-        assert len(actual) == 64
-        assert data == b""
-        assert actual["context_id"].get_value() == 4
-        assert actual["n_transfer_syn"].get_value() == 2
-        assert actual["reserved"].get_value() == 0
-        assert isinstance(actual["abstract_syntax"].get_value(), SyntaxIdElement)
-        assert actual["abstract_syntax"]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert actual["abstract_syntax"]["version"].get_value() == 0
-        transfer_syntaxes = actual["transfer_syntaxes"].get_value()
-        assert len(transfer_syntaxes) == 2
-        assert transfer_syntaxes[0]["uuid"].get_value() == uuid.UUID(bytes=b"\xee" * 16)
-        assert transfer_syntaxes[0]["version"].get_value() == 0
-        assert transfer_syntaxes[1]["uuid"].get_value() == uuid.UUID(bytes=b"\xdd" * 16)
-        assert transfer_syntaxes[1]["version"].get_value() == 0
 
 
 class TestResult:
     def test_create_message(self):
-        message = Result()
-        message["result"] = ContextResult.ACCEPTANCE
-        message["reason"] = ResultReason.REASON_NOT_SPECIFIED
-        syntax = SyntaxIdElement()
-        syntax["uuid"] = uuid.UUID(bytes=b"\xff" * 16)
-        syntax["version"] = 2
-        message["transfer_syntax"] = syntax
-        expected = b"\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00"
+        message = Result(
+            result=ContextResult.ACCEPTANCE,
+            reason=ResultReason.REASON_NOT_SPECIFIED,
+            transfer_syntax=SyntaxIdElement(uuid=UUID_FF, version=2),
+        )
         actual = message.pack()
-        assert len(message) == 24
-        assert actual == expected
+        assert len(actual) == 24
+        assert actual == RESULT
 
     def test_parse_message(self):
-        actual = Result()
-        data = b"\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02\x00\x00\x00"
-        data = actual.unpack(data)
-        assert len(actual) == 24
-        assert data == b""
-        assert actual["result"].get_value() == ContextResult.ACCEPTANCE
-        assert actual["reason"].get_value() == ResultReason.REASON_NOT_SPECIFIED
-        assert actual["transfer_syntax"]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert actual["transfer_syntax"]["version"].get_value() == 2
+        actual = Result.unpack(RESULT)
+        assert actual.result == ContextResult.ACCEPTANCE
+        assert actual.reason == ResultReason.REASON_NOT_SPECIFIED
+        assert actual.transfer_syntax == SyntaxIdElement(uuid=UUID_FF, version=2)
+
+    def test_parse_unknown_result(self):
+        with pytest.raises(ValueError):
+            Result.unpack(b"\x09\x00" + RESULT[2:])
 
 
 class TestBindPDU:
     def test_create_message(self):
-        message = BindPDU()
-        message["pfx_flags"].set_flag(PFlags.PFC_MAYBE)
-        packed_drep = DataRepresentationFormat()
-        packed_drep["integer_character"] = IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN
-        packed_drep["floating_point"] = FloatingPointRepresentation.IEEE
-        message["packed_drep"] = packed_drep
-        message["call_id"] = 4
-        message["assoc_group_id"] = 2
-        con_elem = ContextElement()
-        con_elem["context_id"] = 1
-        syntax = SyntaxIdElement()
-        syntax["uuid"] = uuid.UUID(bytes=b"\xff" * 16)
-        con_elem["abstract_syntax"] = syntax
-        con_elem["transfer_syntaxes"] = [syntax]
-        message["context_elems"] = [con_elem]
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x0b"
-            b"\x40"
-            b"\x10"
-            b"\x00"
-            b"\x00"
-            b"\x00"
-            b"\x48\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\xb8\x10"
-            b"\xb8\x10"
-            b"\x02\x00\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x01"
-            b"\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
+        syntax = SyntaxIdElement(uuid=UUID_FF)
+        message = BindPDU(
+            pfx_flags=PFlags.PFC_MAYBE,
+            packed_drep=DataRepresentationFormat(
+                integer_character=IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN,
+                floating_point=FloatingPointRepresentation.IEEE,
+            ),
+            call_id=4,
+            assoc_group_id=2,
+            context_elems=(ContextElement(context_id=1, abstract_syntax=syntax, transfer_syntaxes=(syntax,)),),
         )
         actual = message.pack()
-        assert len(message) == 72
-        assert actual == expected
+        assert len(actual) == 72
+        assert actual == BIND
 
     def test_parse_message(self):
-        actual = BindPDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x0b"
-            b"\x40"
-            b"\x10"
-            b"\x00"
-            b"\x00"
-            b"\x00"
-            b"\x48\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\xb8\x10"
-            b"\xb8\x10"
-            b"\x02\x00\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x00\x00"
-            b"\x01"
-            b"\x00"
-            b"\x01"
-            b"\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x00\x00\x00\x00"
-        )
-        actual.unpack(data)
-        assert len(actual) == 72
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.BIND
-        assert actual["pfx_flags"].get_value() == PFlags.PFC_MAYBE
-        assert (
-            actual["packed_drep"]["integer_character"].get_value() == IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN
-        )
-        assert actual["packed_drep"]["floating_point"].get_value() == FloatingPointRepresentation.IEEE
-        assert actual["packed_drep"]["reserved1"].get_value() == 0
-        assert actual["packed_drep"]["reserved2"].get_value() == 0
-        assert actual["frag_length"].get_value() == 72
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["max_xmit_frag"].get_value() == 4280
-        assert actual["max_recv_frag"].get_value() == 4280
-        assert actual["assoc_group_id"].get_value() == 2
-        assert actual["n_context_elem"].get_value() == 1
-        assert actual["reserved"].get_value() == 0
-        assert actual["reserved2"].get_value() == 0
-        context_elems = actual["context_elems"].get_value()
-        assert len(context_elems) == 1
-        assert context_elems[0]["context_id"].get_value() == 1
-        assert context_elems[0]["n_transfer_syn"].get_value() == 1
-        assert context_elems[0]["reserved"].get_value() == 0
-        assert context_elems[0]["abstract_syntax"]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert context_elems[0]["abstract_syntax"]["version"].get_value() == 0
-        transfer_syntaxes = context_elems[0]["transfer_syntaxes"].get_value()
-        assert len(transfer_syntaxes) == 1
-        assert transfer_syntaxes[0]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert transfer_syntaxes[0]["version"].get_value() == 0
-        assert actual["auth_verifier"].get_value() == b""
+        actual = BindPDU.unpack(BIND)
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.BIND
+        assert actual.pfx_flags == PFlags.PFC_MAYBE
+        assert actual.packed_drep == DataRepresentationFormat()
+        assert actual.call_id == 4
+        assert actual.max_xmit_frag == 4280
+        assert actual.max_recv_frag == 4280
+        assert actual.assoc_group_id == 2
+        assert len(actual.context_elems) == 1
+        assert actual.context_elems[0].context_id == 1
+        assert actual.context_elems[0].abstract_syntax == SyntaxIdElement(uuid=UUID_FF, version=0)
+        assert actual.context_elems[0].transfer_syntaxes == (SyntaxIdElement(uuid=UUID_FF, version=0),)
+        assert actual.auth_verifier == b""
+
+    def test_auth_verifier(self):
+        message = BindPDU(call_id=1, auth_verifier=b"\x01\x02\x03\x04")
+        data = message.pack()
+        assert data[8:12] == b"\x20\x00\x04\x00"  # frag_length = 32, auth_length = 4
+        assert BindPDU.unpack(data) == message
 
 
 class TestBindAckPDU:
     def test_create_message(self):
-        message = BindAckPDU()
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 4
-        message["max_xmit_frag"] = 4280
-        message["max_recv_frag"] = 4280
-        message["assoc_group_id"] = 2
-        message["sec_addr"] = b"\x5c\x70\x69\x70\x65\x5c\x6e\x74\x73\x76\x63\x73\x00"
-
-        syntax = SyntaxIdElement()
-        syntax["uuid"] = uuid.UUID(bytes=b"\xff" * 16)
-        syntax["version"] = 2
-        res1 = Result()
-        res1["result"] = ContextResult.ACCEPTANCE
-        res1["reason"] = ResultReason.REASON_NOT_SPECIFIED
-        res1["transfer_syntax"] = syntax
-        res2 = Result()
-        res2["result"] = ContextResult.NEGOTIATE_ACK
-        res2["reason"] = ResultReason.LOCAL_LIMIT_EXCEEDED
-        res2["transfer_syntax"] = syntax
-        message["results"] = [res1, res2]
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x0c"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x5c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\xb8\x10"
-            b"\xb8\x10"
-            b"\x02\x00\x00\x00"
-            b"\x0d\x00"
-            b"\x5c\x70\x69\x70\x65\x5c\x6e\x74"
-            b"\x73\x76\x63\x73\x00"
-            b"\x00"
-            b"\x02"
-            b"\x00"
-            b"\x00\x00"
-            b"\x00\x00"
-            b"\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x02\x00\x00\x00"
-            b"\x03\x00"
-            b"\x03\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x02\x00\x00\x00"
-        )
-        actual = message.pack()
-        assert len(message) == 92
-        assert actual == expected
+        actual = _bind_ack().pack()
+        assert len(actual) == 92
+        assert actual == BIND_ACK
 
     def test_parse_message(self):
-        actual = BindAckPDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x0c"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x5c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\xb8\x10"
-            b"\xb8\x10"
-            b"\x02\x00\x00\x00"
-            b"\x0d\x00"
-            b"\x5c\x70\x69\x70\x65\x5c\x6e\x74"
-            b"\x73\x76\x63\x73\x00"
-            b"\x00"
-            b"\x02"
-            b"\x00"
-            b"\x00\x00"
-            b"\x00\x00"
-            b"\x00\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x02\x00\x00\x00"
-            b"\x03\x00"
-            b"\x03\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x02\x00\x00\x00"
-        )
-        actual.unpack(data)
-        assert len(actual) == 92
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == 12
-        assert actual["pfx_flags"].get_value() == 0
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 92
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["max_xmit_frag"].get_value() == 4280
-        assert actual["max_recv_frag"].get_value() == 4280
-        assert actual["assoc_group_id"].get_value() == 2
-        assert actual["sec_addr_len"].get_value() == 13
-        assert actual["sec_addr"].get_value() == b"\x5c\x70\x69\x70\x65\x5c\x6e\x74\x73\x76\x63\x73\x00"
-        assert actual["pad2"].get_value() == b"\x00"
-        assert actual["n_results"].get_value() == 2
-        assert actual["reserved"].get_value() == 0
-        assert actual["reserved2"].get_value() == 0
-        results = actual["results"].get_value()
-        assert len(results) == 2
-        assert results[0]["result"].get_value() == ContextResult.ACCEPTANCE
-        assert results[0]["reason"].get_value() == ResultReason.REASON_NOT_SPECIFIED
-        assert results[0]["transfer_syntax"]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert results[0]["transfer_syntax"]["version"].get_value() == 2
-        assert results[1]["result"].get_value() == ContextResult.NEGOTIATE_ACK
-        assert results[1]["reason"].get_value() == ResultReason.LOCAL_LIMIT_EXCEEDED
-        assert results[1]["transfer_syntax"]["uuid"].get_value() == uuid.UUID(bytes=b"\xff" * 16)
-        assert results[1]["transfer_syntax"]["version"].get_value() == 2
-        assert actual["auth_verifier"].get_value() == b""
+        actual = BindAckPDU.unpack(BIND_ACK)
+        assert actual == _bind_ack()
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.BIND_ACK
+        assert actual.pfx_flags == 0
+        assert actual.packed_drep.pack() == DREP
+        assert actual.call_id == 4
+        assert actual.max_xmit_frag == 4280
+        assert actual.max_recv_frag == 4280
+        assert actual.assoc_group_id == 2
+        assert actual.sec_addr == b"\x5c\x70\x69\x70\x65\x5c\x6e\x74\x73\x76\x63\x73\x00"
+        assert len(actual.results) == 2
+        assert actual.results[0].result == ContextResult.ACCEPTANCE
+        assert actual.results[0].reason == ResultReason.REASON_NOT_SPECIFIED
+        assert actual.results[1].result == ContextResult.NEGOTIATE_ACK
+        assert actual.results[1].reason == ResultReason.LOCAL_LIMIT_EXCEEDED
+        assert actual.auth_verifier == b""
+
+    @pytest.mark.parametrize("sec_addr_len", range(0, 12))
+    def test_pad2_alignment(self, sec_addr_len):
+        message = BindAckPDU(sec_addr=b"\x01" * sec_addr_len, results=_bind_ack().results)
+        data = message.pack()
+        # n_results is aligned to a 4 byte boundary
+        assert (26 + sec_addr_len + BindAckPDU._pad2_size(sec_addr_len)) % 4 == 0
+        assert BindAckPDU.unpack(data) == message
 
 
 class TestBindNakPDU:
     def test_create_message(self):
-        message = BindNakPDU()
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 4
-        message["provider_reject_reason"] = BindNakReason.LOCAL_LIMIT_EXCEEDED
-        message["p_protocols"] = [5]
-        expected = b"\x05\x00\x0d\x00\x10\x00\x00\x00\x15\x00\x00\x00\x04\x00\x00\x00\x02\x00\x01\x05\x00"
+        message = BindNakPDU(call_id=4, provider_reject_reason=BindNakReason.LOCAL_LIMIT_EXCEEDED, p_protocols=(5,))
         actual = message.pack()
         assert len(actual) == 21
-        assert actual == expected
+        assert actual == BIND_NAK
 
     def test_parse_message(self):
-        actual = BindNakPDU()
-        data = b"\x05\x00\x0d\x00\x10\x00\x00\x00\x15\x00\x00\x00\x04\x00\x00\x00\x02\x00\x01\x05\x00"
-        data = actual.unpack(data)
-        assert len(actual) == 21
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.BIND_NAK
-        assert actual["pfx_flags"].get_value() == 0
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 21
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["provider_reject_reason"].get_value() == BindNakReason.LOCAL_LIMIT_EXCEEDED
-        assert actual["n_protocols"].get_value() == 1
-        assert len(actual["p_protocols"].get_value()) == 1
-        assert actual["p_protocols"][0] == 5
+        actual = BindNakPDU.unpack(BIND_NAK)
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.BIND_NAK
+        assert actual.pfx_flags == 0
+        assert actual.packed_drep.pack() == DREP
+        assert actual.call_id == 4
+        assert actual.provider_reject_reason == BindNakReason.LOCAL_LIMIT_EXCEEDED
+        assert actual.p_protocols == (5,)
 
 
 class TestFaultPDU:
     def test_create_message(self):
-        message = FaultPDU()
-        message["pfx_flags"].set_flag(PFlags.PFC_DID_NOT_EXECUTE)
-        message["pfx_flags"].set_flag(PFlags.PFC_LAST_FRAG)
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 1
-        message["alloc_hint"] = 32
-        message["status"] = FaultStatus.NCA_S_FAULT_ADDR_ERROR
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x03"
-            b"\x22"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x20\x00\x00\x00"
-            b"\x00\x00"
-            b"\x00"
-            b"\x00"
-            b"\x02\x00\x00\x1c"
+        message = FaultPDU(
+            pfx_flags=PFlags.PFC_DID_NOT_EXECUTE | PFlags.PFC_LAST_FRAG,
+            call_id=1,
+            alloc_hint=32,
+            status=FaultStatus.NCA_S_FAULT_ADDR_ERROR,
         )
         actual = message.pack()
-        assert len(message) == 28
-        assert actual == expected
+        assert len(actual) == 28
+        assert actual == FAULT
 
     def test_parse_message(self):
-        actual = FaultPDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x03"
-            b"\x22"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x01\x00\x00\x00"
-            b"\x20\x00\x00\x00"
-            b"\x00\x00"
-            b"\x00"
-            b"\x00"
-            b"\x02\x00\x00\x1c"
-        )
-        data = actual.unpack(data)
-        assert len(actual) == 28
-        assert data == b""
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.FAULT
-        assert actual["pfx_flags"].get_value() == 34
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 28
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 1
-        assert actual["alloc_hint"].get_value() == 32
-        assert actual["p_cont_id"].get_value() == 0
-        assert actual["cancel_count"].get_value() == 0
-        assert actual["reserved"].get_value() == 0
-        assert actual["status"].get_value() == FaultStatus.NCA_S_FAULT_ADDR_ERROR
+        actual = FaultPDU.unpack(FAULT)
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.FAULT
+        assert actual.pfx_flags == 34
+        assert actual.packed_drep.pack() == DREP
+        assert actual.call_id == 1
+        assert actual.alloc_hint == 32
+        assert actual.p_cont_id == 0
+        assert actual.cancel_count == 0
+        assert actual.status == FaultStatus.NCA_S_FAULT_ADDR_ERROR
+        assert isinstance(actual.status, FaultStatus)
+
+    def test_parse_unknown_status(self):
+        actual = FaultPDU.unpack(FAULT[:-4] + b"\x05\x00\x00\x00")
+        assert actual.status == 5
+        assert not isinstance(actual.status, FaultStatus)
 
 
 class TestRequestPDU:
     def test_create_message(self):
-        message = RequestPDU()
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 4
-        message["cont_id"] = 1
-        message["opnum"] = 10
-        message["stub_data"] = b"\x01\x02\x03\x04"
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x00"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00"
-            b"\x0a\x00"
-            b"\x01\x02\x03\x04"
-        )
+        message = RequestPDU(call_id=4, cont_id=1, opnum=10, stub_data=b"\x01\x02\x03\x04")
         actual = message.pack()
-        assert len(message) == 28
-        assert actual == expected
+        assert len(actual) == 28
+        assert actual == REQUEST
 
     def test_create_message_with_object(self):
-        message = RequestPDU()
-        message["pfx_flags"].set_flag(PFlags.PFC_OBJECT_UUID)
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 4
-        message["cont_id"] = 1
-        message["opnum"] = 10
-        message["object"] = b"\xff" * 16
-        message["stub_data"] = b"\x01\x02\x03\x04"
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x00"
-            b"\x80"
-            b"\x10\x00\x00\x00"
-            b"\x2c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00"
-            b"\x0a\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x01\x02\x03\x04"
-        )
+        message = RequestPDU(call_id=4, cont_id=1, opnum=10, object=UUID_FF, stub_data=b"\x01\x02\x03\x04")
         actual = message.pack()
-        assert len(message) == 44
-        assert actual == expected
+        assert len(actual) == 44
+        assert actual == REQUEST_WITH_OBJECT
 
     def test_parse_message(self):
-        actual = RequestPDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x00"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00"
-            b"\x0a\x00"
-            b"\x01\x02\x03\x04"
-        )
-        data = actual.unpack(data)
-        assert len(actual) == 28
-        assert data == b""
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.REQUEST
-        assert actual["pfx_flags"].get_value() == 0
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 28
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["alloc_hint"].get_value() == 0
-        assert actual["cont_id"].get_value() == 1
-        assert actual["opnum"].get_value() == 10
-        assert actual["object"].get_value() == b""
-        assert actual["stub_data"].get_value() == b"\x01\x02\x03\x04"
-        assert actual["auth_verifier"].get_value() == b""
+        actual = RequestPDU.unpack(REQUEST)
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.REQUEST
+        assert actual.pfx_flags == 0
+        assert actual.packed_drep.pack() == DREP
+        assert actual.call_id == 4
+        assert actual.alloc_hint == 0
+        assert actual.cont_id == 1
+        assert actual.opnum == 10
+        assert actual.object is None
+        assert actual.stub_data == b"\x01\x02\x03\x04"
+        assert actual.auth_verifier == b""
 
     def test_parse_message_with_object(self):
-        actual = RequestPDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x00"
-            b"\x80"
-            b"\x10\x00\x00\x00"
-            b"\x2c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x00\x00\x00\x00"
-            b"\x01\x00"
-            b"\x0a\x00"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\xff\xff\xff\xff\xff\xff\xff\xff"
-            b"\x01\x02\x03\x04"
-        )
-        data = actual.unpack(data)
-        assert len(actual) == 44
-        assert data == b""
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.REQUEST
-        assert actual["pfx_flags"].get_value() == 128
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 44
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["alloc_hint"].get_value() == 0
-        assert actual["cont_id"].get_value() == 1
-        assert actual["opnum"].get_value() == 10
-        assert actual["object"].get_value() == b"\xff" * 16
-        assert actual["stub_data"].get_value() == b"\x01\x02\x03\x04"
-        assert actual["auth_verifier"].get_value() == b""
+        actual = RequestPDU.unpack(REQUEST_WITH_OBJECT)
+        assert actual.pfx_flags == PFlags.PFC_OBJECT_UUID
+        assert actual.call_id == 4
+        assert actual.cont_id == 1
+        assert actual.opnum == 10
+        assert actual.object == UUID_FF
+        assert actual.stub_data == b"\x01\x02\x03\x04"
+        assert actual.auth_verifier == b""
+
+    def test_parse_message_with_auth_verifier(self):
+        message = RequestPDU(call_id=4, opnum=10, stub_data=b"\x01\x02", auth_verifier=b"\x03\x04\x05")
+        actual = RequestPDU.unpack(message.pack())
+        assert actual.stub_data == b"\x01\x02"
+        assert actual.auth_verifier == b"\x03\x04\x05"
 
 
 class TestResponsePDU:
     def test_create_message(self):
-        message = ResponsePDU()
-        message["packed_drep"] = DataRepresentationFormat()
-        message["call_id"] = 4
-        message["alloc_hint"] = 8
-        message["cont_id"] = 12
-        message["cancel_count"] = 1
-        message["stub_data"] = b"\x01\x02\x03\x04"
-        expected = (
-            b"\x05"
-            b"\x00"
-            b"\x02"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x08\x00\x00\x00"
-            b"\x0c\x00"
-            b"\x01"
-            b"\x00"
-            b"\x01\x02\x03\x04"
-        )
+        message = ResponsePDU(call_id=4, alloc_hint=8, cont_id=12, cancel_count=1, stub_data=b"\x01\x02\x03\x04")
         actual = message.pack()
-        assert len(message) == 28
-        assert actual == expected
+        assert len(actual) == 28
+        assert actual == RESPONSE
 
     def test_parse_message(self):
-        actual = ResponsePDU()
-        data = (
-            b"\x05"
-            b"\x00"
-            b"\x02"
-            b"\x00"
-            b"\x10\x00\x00\x00"
-            b"\x1c\x00"
-            b"\x00\x00"
-            b"\x04\x00\x00\x00"
-            b"\x08\x00\x00\x00"
-            b"\x0c\x00"
-            b"\x01"
-            b"\x00"
-            b"\x01\x02\x03\x04"
-        )
-        data = actual.unpack(data)
-        assert len(actual) == 28
-        assert data == b""
-        assert actual["rpc_vers"].get_value() == 5
-        assert actual["rpc_vers_minor"].get_value() == 0
-        assert actual["ptype"].get_value() == PType.RESPONSE
-        assert actual["pfx_flags"].get_value() == 0
-        assert actual["packed_drep"].pack() == b"\x10\x00\x00\x00"
-        assert actual["frag_length"].get_value() == 28
-        assert actual["auth_length"].get_value() == 0
-        assert actual["call_id"].get_value() == 4
-        assert actual["alloc_hint"].get_value() == 8
-        assert actual["cont_id"].get_value() == 12
-        assert actual["cancel_count"].get_value() == 1
-        assert actual["reserved"].get_value() == 0
-        assert actual["stub_data"].get_value() == b"\x01\x02\x03\x04"
-        assert actual["auth_verifier"].get_value() == b""
+        actual = ResponsePDU.unpack(RESPONSE)
+        assert actual.rpc_vers == 5
+        assert actual.rpc_vers_minor == 0
+        assert actual.PTYPE == PType.RESPONSE
+        assert actual.pfx_flags == 0
+        assert actual.packed_drep.pack() == DREP
+        assert actual.call_id == 4
+        assert actual.alloc_hint == 8
+        assert actual.cont_id == 12
+        assert actual.cancel_count == 1
+        assert actual.stub_data == b"\x01\x02\x03\x04"
+        assert actual.auth_verifier == b""
+
+    def test_parse_message_with_trailing_data(self):
+        # Data past frag_length is not part of the PDU
+        actual = ResponsePDU.unpack(RESPONSE + b"\xff\xff")
+        assert actual.stub_data == b"\x01\x02\x03\x04"
