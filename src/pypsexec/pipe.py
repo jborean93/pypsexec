@@ -1,7 +1,9 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import dataclasses
 import logging
+import struct
 import threading
 import warnings
 from abc import (
@@ -27,12 +29,6 @@ from smbprotocol.open import (
     FilePipePrinterAccessMask,
     ImpersonationLevel,
     Open,
-)
-from smbprotocol.structure import (
-    BoolField,
-    BytesField,
-    IntField,
-    Structure,
 )
 
 log = logging.getLogger(__name__)
@@ -64,9 +60,8 @@ def open_pipe(tree, name, access_mask, fsctl_wait=False):
         wait_pipe["file_id"] = b"\xff" * 16
         wait_pipe["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
 
-        fsctl_data = FSCTLPipeWait()
-        fsctl_data["name"] = name.encode("utf-16-le")
-        wait_pipe["buffer"] = fsctl_data
+        fsctl_data = FSCTLPipeWait(name=name)
+        wait_pipe["buffer"] = fsctl_data.pack()
 
         log.info("Sending FSCTL_PIPE_WAIT for pipe %s" % name)
         log.debug(str(fsctl_data))
@@ -87,24 +82,33 @@ def open_pipe(tree, name, access_mask, fsctl_wait=False):
     return pipe
 
 
-class FSCTLPipeWait(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FSCTLPipeWait:
     """
     [MS-FSCC] 2.3.31 FSCTL_PIPE_WAIT Request
 
     The FSCTL_PIPE_WAIT Request requests that the server wait until either a
     time-out interval elapses or an instance of the specified named pipe is
     available for connection.
+
+    The name is encoded as UTF-16-LE when packed and timeout_specified is set
+    when timeout is greater than 0.
     """
 
-    def __init__(self):
-        self.fields = {
-            "timeout": IntField(size=8),
-            "name_length": IntField(size=4, default=lambda s: len(s["name"])),
-            "timeout_specified": BoolField(size=1, default=lambda s: s["timeout"].get_value() > 0),
-            "padding": IntField(size=1),
-            "name": BytesField(size=lambda s: s["name_length"].get_value()),
-        }
-        super().__init__()
+    name: str
+    timeout: int = 0
+
+    def pack(self) -> bytes:
+        b_name = self.name.encode("utf-16-le")
+        return struct.pack("<qI?B", self.timeout, len(b_name), self.timeout > 0, 0) + b_name
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> "FSCTLPipeWait":
+        timeout, name_length = struct.unpack_from("<qI", data, 0)
+        return cls(
+            name=bytes(data[14 : 14 + name_length]).decode("utf-16-le"),
+            timeout=timeout,
+        )
 
 
 class InputPipe:

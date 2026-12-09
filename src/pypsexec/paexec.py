@@ -1,25 +1,23 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+from __future__ import annotations
+
+import collections.abc as c
+import dataclasses
+import datetime
+import enum
 import os
 import pkgutil
 import struct
 
-from smbprotocol.structure import (
-    BoolField,
-    BytesField,
-    DateTimeField,
-    EnumField,
-    IntField,
-    ListField,
-    Structure,
-    StructureField,
-)
-
 from pypsexec.exceptions import PAExecException
 
+_EPOCH_FILETIME = 116444736000000000  # 1970-01-01 as a MS FILETIME int
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
 
-def paexec_out_stream(buffer_size=4096):
+
+def paexec_out_stream(buffer_size: int = 4096) -> c.Iterator[tuple[bytes, int]]:
     """
     Creates a generator to read the PAExec executable data as a bytes stream. Currently the version of the paexec.exe
     is at 1.27.
@@ -30,12 +28,13 @@ def paexec_out_stream(buffer_size=4096):
     :return:  (bytes, offset) = the butes and the offset of the bytes string
     """
     b_data = pkgutil.get_data("pypsexec", "paexec.exe")
+    assert b_data is not None
     byte_count = len(b_data)
     for i in range(0, byte_count, buffer_size):
         yield b_data[i : i + buffer_size], i
 
 
-def get_unique_id(pid, computer_name):
+def get_unique_id(pid: int, computer_name: str) -> int:
     """
     https://github.com/poweradminllc/PAExec/blob/master/Remote.cpp#L1045-L1065
     DWORD RemMsg::GetUniqueID()
@@ -57,7 +56,36 @@ def get_unique_id(pid, computer_name):
     return pid ^ struct.unpack("<L", bcomp_name)[0]
 
 
-class PAExecMsgId:
+def _pack_filetime(value: datetime.datetime) -> bytes:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.UTC)
+    microseconds = (value - _EPOCH) // datetime.timedelta(microseconds=1)
+    return struct.pack("<Q", _EPOCH_FILETIME + (microseconds * 10))
+
+
+def _unpack_filetime(data: bytes | memoryview) -> datetime.datetime:
+    value = struct.unpack("<Q", data)[0]
+    try:
+        return _EPOCH + datetime.timedelta(microseconds=(value - _EPOCH_FILETIME) // 10)
+    except OverflowError:
+        # 9999 is the max value a datetime can be so we just default to that.
+        return datetime.datetime.max
+
+
+def _pack_str(value: str) -> bytes:
+    """Packs a string as a UInt32 char count followed by the UTF-16-LE bytes."""
+    b_value = value.encode("utf-16-le")
+    return struct.pack("<I", len(b_value) // 2) + b_value
+
+
+def _unpack_str(view: memoryview, offset: int) -> tuple[str, int]:
+    """Unpacks a string packed by _pack_str, returning the value and the offset after it."""
+    length = struct.unpack_from("<I", view, offset)[0] * 2
+    offset += 4
+    return bytes(view[offset : offset + length]).decode("utf-16-le"), offset + length
+
+
+class PAExecMsgId(enum.IntEnum):
     """
     https://github.com/poweradminllc/PAExec/blob/master/stdafx.h#L52-L57
     The various ID's used by PAExec when sending messages to and from the
@@ -72,7 +100,7 @@ class PAExecMsgId:
     MSGID_FAILED = 6
 
 
-class ProcessPriority:
+class ProcessPriority(enum.IntEnum):
     """
     https://msdn.microsoft.com/en-us/library/windows/desktop/ms683211(v=vs.85).aspx
     Set's the priority of the thread in the current process
@@ -86,7 +114,8 @@ class ProcessPriority:
     REALTIME_PRIORITY_CLASS = 0x00000100
 
 
-class PAExecMsg(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecMsg:
     """
     Generic message from PAExec, the first 2 bytes denotes the Msg ID
     that tells the host the type of message it is and the buffer contents
@@ -97,22 +126,29 @@ class PAExecMsg(Structure):
     structures that have been defined are PAStartBuffer, PAReturnBuffer
     """
 
-    def __init__(self):
-        self.fields = {
-            "msg_id": EnumField(size=2, enum_type=PAExecMsgId),
-            "unique_id": IntField(size=4),
-            "buffer_length": IntField(size=4, default=lambda s: len(s["buffer"])),
-            "buffer": BytesField(size=lambda s: s["buffer_length"].get_value()),
-        }
-        super().__init__()
+    msg_id: PAExecMsgId
+    unique_id: int
+    buffer: bytes = b""
 
-    def check_resp(self):
-        msg_id = self["msg_id"].get_value()
-        if msg_id != PAExecMsgId.MSGID_OK:
-            raise PAExecException(msg_id, self["buffer"].get_value())
+    def pack(self) -> bytes:
+        return struct.pack("<HII", self.msg_id, self.unique_id, len(self.buffer)) + self.buffer
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecMsg:
+        msg_id, unique_id, buffer_length = struct.unpack_from("<HII", data, 0)
+        return cls(
+            msg_id=PAExecMsgId(msg_id),
+            unique_id=unique_id,
+            buffer=bytes(data[10 : 10 + buffer_length]),
+        )
+
+    def check_resp(self) -> None:
+        if self.msg_id != PAExecMsgId.MSGID_OK:
+            raise PAExecException(self.msg_id, self.buffer)
 
 
-class PAExecSettingsMsg(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecSettingsMsg:
     """
     Custom PAExecMsg structure that contains the settings used by PAExec to
     configure the remote process. The structure is different from the standard
@@ -128,70 +164,51 @@ class PAExecSettingsMsg(Structure):
     the settings used by PAExec.
     """
 
-    def __init__(self):
-        self.fields = {
-            "msg_id": EnumField(size=2, default=PAExecMsgId.MSGID_SETTINGS, enum_type=PAExecMsgId),
-            "xor_val": IntField(size=4, default=os.urandom(4)),
-            "unique_id": IntField(size=4),
-            "buffer_len": IntField(size=4),
-            "buffer": StructureField(structure_type=PAExecSettingsBuffer),
-        }
-        super().__init__()
+    unique_id: int
+    buffer: PAExecSettingsBuffer
+    msg_id: PAExecMsgId = PAExecMsgId.MSGID_SETTINGS
+    xor_val: int = dataclasses.field(default_factory=lambda: struct.unpack("<I", os.urandom(4))[0])
 
-    def pack(self):
-        # need to xor the buffer as expected by PAExec
-        xor_value = self["xor_val"].get_value()
+    def pack(self) -> bytes:
+        # The unique id, buffer length, and buffer are xor'd. This matches
+        # RemMsg::GetDataToSend in PAExec's Remote.cpp.
+        buffer = self.buffer.pack()
+        input_data = struct.pack("<II", self.unique_id, len(buffer)) + buffer
+        return struct.pack("<HI", self.msg_id, self.xor_val) + _xor_data(self.xor_val, input_data)
 
-        # the id, length and buffer itself is xor'd
-        input_data = self["unique_id"].pack() + self["buffer_len"].pack() + self["buffer"].pack()
-        buffer = self._xor_data(xor_value, input_data)
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecSettingsMsg:
+        msg_id, xor_val = struct.unpack_from("<HI", data, 0)
+        buffer_data = _xor_data(xor_val, bytes(data[6:]))
+        unique_id = struct.unpack_from("<I", buffer_data, 0)[0]
 
-        # build the final data structure
-        data = self["msg_id"].pack()
-        data += self["xor_val"].pack()
-        data += buffer
+        return cls(
+            msg_id=PAExecMsgId(msg_id),
+            xor_val=xor_val,
+            unique_id=unique_id,
+            buffer=PAExecSettingsBuffer.unpack(buffer_data[8:]),
+        )
 
-        return data
 
-    def unpack(self, data):
-        # need to de-xor the buffer to get human readable values
-        xor_value = struct.unpack("<L", data[2:6])[0]
-        buffer = data[6:]
-        buffer_data = self._xor_data(xor_value, buffer)
+def _xor_data(xor_value: int, data: bytes) -> bytes:
+    buffer = bytearray()
+    next_bytes = data[:4]
 
-        unique_id = buffer_data[:4]
-        buffer_len = buffer_data[4:8]
-        structure_a = PAExecSettingsBuffer()
-        structure_a.unpack(buffer_data[8:])
-
-        self["msg_id"] = data[:2]
-        self["xor_val"] = data[2:6]
-        self["unique_id"] = unique_id
-        self["buffer_len"] = buffer_len
-        self["buffer"] = structure_a
-        return b""
-
-    def _xor_data(self, xor_value, data):
-        buffer = b""
-        next_bytes = data[:4]
-
-        for i in range(0, len(data) - 4):
-            int_value = struct.unpack("<L", next_bytes)[0]
-            xored_value = int_value ^ xor_value
-            new_bytes = struct.pack("<L", xored_value)
-            buffer += new_bytes[:1]
-            next_bytes = new_bytes[1:] + data[i + 4 : i + 5]
-            xor_value += 3
-
+    for i in range(0, len(data) - 4):
         int_value = struct.unpack("<L", next_bytes)[0]
-        xored_value = int_value ^ xor_value
-        new_bytes = struct.pack("<L", xored_value)
-        buffer += new_bytes
+        new_bytes = struct.pack("<L", int_value ^ xor_value)
+        buffer += new_bytes[:1]
+        next_bytes = new_bytes[1:] + data[i + 4 : i + 5]
+        xor_value = (xor_value + 3) & 0xFFFFFFFF
 
-        return buffer
+    int_value = struct.unpack("<L", next_bytes)[0]
+    buffer += struct.pack("<L", int_value ^ xor_value)
+
+    return bytes(buffer)
 
 
-class PAExecSettingsBuffer(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecSettingsBuffer:
     """
     https://github.com/poweradminllc/PAExec/blob/master/stdafx.h#L132-L341
     A PAExec buffer that contains the settings used by the remote PAExec
@@ -199,136 +216,239 @@ class PAExecSettingsBuffer(Structure):
     be configured such as the remote user as well as the executable and
     arguments used to start the process.
 
-    All BytesFields in this structure are utf-16-le encoded strings and should
-    be encoded before setting in the structure.
+    String fields are encoded as UTF-16-LE when packed.
     """
 
-    def __init__(self):
-        self.fields = {
-            "version": IntField(size=4, default=1),
-            "num_processors": IntField(size=4, default=lambda s: len(s["processors"].get_value())),
-            "processors": ListField(
-                size=lambda s: s["num_processors"].get_value() * 4,
-                list_count=lambda s: s["num_processors"].get_value(),
-                list_type=IntField(size=4),
-            ),
-            "copy_files": BoolField(size=1),
-            "force_copy": BoolField(size=1),
-            "copy_if_newer_or_higher_ver": BoolField(size=1),
-            "asynchronous": BoolField(size=1),
-            "dont_load_profile": BoolField(size=1),
-            "interactive_session": IntField(size=4),
-            "interactive": BoolField(size=1),
-            "run_elevated": BoolField(size=1),
-            "run_limited": BoolField(size=1),
-            "password_len": IntField(size=4, default=lambda s: int(len(s["password"]) / 2)),
-            "password": BytesField(size=lambda s: s["password_len"].get_value() * 2),
-            "username_len": IntField(size=4, default=lambda s: int(len(s["username"]) / 2)),
-            "username": BytesField(size=lambda s: s["username_len"].get_value() * 2),
-            "use_system_account": BoolField(size=1),
-            "working_dir_len": IntField(size=4, default=lambda s: int(len(s["working_dir"]) / 2)),
-            "working_dir": BytesField(size=lambda s: s["working_dir_len"].get_value() * 2),
-            "show_ui_on_win_logon": BoolField(size=1),
-            "priority": EnumField(size=4, default=ProcessPriority.NORMAL_PRIORITY_CLASS, enum_type=ProcessPriority),
-            "executable_len": IntField(size=4, default=lambda s: int(len(s["executable"]) / 2)),
-            "executable": BytesField(size=lambda s: s["executable_len"].get_value() * 2),
-            "arguments_len": IntField(size=4, default=lambda s: int(len(s["arguments"]) / 2)),
-            "arguments": BytesField(size=lambda s: s["arguments_len"].get_value() * 2),
-            "disable_file_redirection": BoolField(size=1),
-            "enable_debug": BoolField(size=1),
-            "remote_log_path_len": IntField(size=4, default=lambda s: int(len(s["remote_log_path"]) / 2)),
-            "remote_log_path": BytesField(size=lambda s: s["remote_log_path_len"].get_value() * 2),
-            "no_delete": BoolField(size=1),
-            "src_dir_len": IntField(size=4, default=lambda s: int(len(s["src_dir"]) / 2)),
-            "src_dir": BytesField(size=lambda s: s["src_dir_len"].get_value() * 2),
-            "dest_dir_len": IntField(size=4, default=lambda s: int(len(s["dest_dir"]) / 2)),
-            "dest_dir": BytesField(size=lambda s: s["dest_dir_len"].get_value() * 2),
-            "num_src_files": IntField(size=4, default=lambda s: len(s["src_files"].get_value())),
-            "src_files": ListField(
-                list_count=lambda s: s["num_src_files"].get_value(),
-                list_type=StructureField(structure_type=PAExecFileInfo),
-                unpack_func=lambda s, d: self._unpack_file_list(s, d, "num_src_files"),
-            ),
-            "num_dest_files": IntField(size=4, default=lambda s: len(s["dest_files"].get_value())),
-            "dest_files": ListField(
-                list_count=lambda s: s["num_dest_files"].get_value(),
-                list_type=StructureField(structure_type=PAExecFileInfo),
-                unpack_func=lambda s, d: self._unpack_file_list(s, d, "num_dest_files"),
-            ),
-            "timeout_seconds": IntField(size=4),
-        }
-        super().__init__()
+    version: int = 1
+    processors: tuple[int, ...] = ()
+    copy_files: bool = False
+    force_copy: bool = False
+    copy_if_newer_or_higher_ver: bool = False
+    asynchronous: bool = False
+    dont_load_profile: bool = False
+    interactive_session: int = 0
+    interactive: bool = False
+    run_elevated: bool = False
+    run_limited: bool = False
+    password: str = dataclasses.field(default="", repr=False)
+    username: str = ""
+    use_system_account: bool = False
+    working_dir: str = ""
+    show_ui_on_win_logon: bool = False
+    priority: ProcessPriority = ProcessPriority.NORMAL_PRIORITY_CLASS
+    executable: str = ""
+    arguments: str = ""
+    disable_file_redirection: bool = False
+    enable_debug: bool = False
+    remote_log_path: str = ""
+    no_delete: bool = False
+    src_dir: str = ""
+    dest_dir: str = ""
+    src_files: tuple[PAExecFileInfo, ...] = ()
+    dest_files: tuple[PAExecFileInfo, ...] = ()
+    timeout_seconds: int = 0
 
-    def _unpack_file_list(self, structure, data, len_field):
-        files = []
-        remaining_data = data
-        for i in range(0, structure[len_field].get_value()):
-            file_structure, remaining_data = self._get_file(remaining_data)
-            files.append(file_structure)
-        return files
+    def pack(self) -> bytes:
+        return b"".join(
+            [
+                struct.pack(f"<II{len(self.processors)}I", self.version, len(self.processors), *self.processors),
+                struct.pack(
+                    "<?????I???",
+                    self.copy_files,
+                    self.force_copy,
+                    self.copy_if_newer_or_higher_ver,
+                    self.asynchronous,
+                    self.dont_load_profile,
+                    self.interactive_session,
+                    self.interactive,
+                    self.run_elevated,
+                    self.run_limited,
+                ),
+                _pack_str(self.password),
+                _pack_str(self.username),
+                struct.pack("<?", self.use_system_account),
+                _pack_str(self.working_dir),
+                struct.pack("<?I", self.show_ui_on_win_logon, self.priority),
+                _pack_str(self.executable),
+                _pack_str(self.arguments),
+                struct.pack("<??", self.disable_file_redirection, self.enable_debug),
+                _pack_str(self.remote_log_path),
+                struct.pack("<?", self.no_delete),
+                _pack_str(self.src_dir),
+                _pack_str(self.dest_dir),
+                struct.pack("<I", len(self.src_files)),
+                *(f.pack() for f in self.src_files),
+                struct.pack("<I", len(self.dest_files)),
+                *(f.pack() for f in self.dest_files),
+                struct.pack("<I", self.timeout_seconds),
+            ]
+        )
 
-    def _get_file(self, data):
-        min_size = 21
-        filename_size = struct.unpack("<L", data[:4])[0]
-        structure_end_offset = min_size + (filename_size * 2)
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecSettingsBuffer:
+        view = memoryview(data)
 
-        file_structure_data = data[:structure_end_offset]
-        file_structure = PAExecFileInfo()
-        file_structure.unpack(file_structure_data)
-        return file_structure, data[structure_end_offset:]
+        version, num_processors = struct.unpack_from("<II", view, 0)
+        offset = 8
+        processors = struct.unpack_from(f"<{num_processors}I", view, offset)
+        offset += num_processors * 4
+
+        (
+            copy_files,
+            force_copy,
+            copy_if_newer_or_higher_ver,
+            asynchronous,
+            dont_load_profile,
+            interactive_session,
+            interactive,
+            run_elevated,
+            run_limited,
+        ) = struct.unpack_from("<?????I???", view, offset)
+        offset += 12
+
+        password, offset = _unpack_str(view, offset)
+        username, offset = _unpack_str(view, offset)
+        use_system_account = struct.unpack_from("<?", view, offset)[0]
+        offset += 1
+        working_dir, offset = _unpack_str(view, offset)
+        show_ui_on_win_logon, priority = struct.unpack_from("<?I", view, offset)
+        offset += 5
+        executable, offset = _unpack_str(view, offset)
+        arguments, offset = _unpack_str(view, offset)
+        disable_file_redirection, enable_debug = struct.unpack_from("<??", view, offset)
+        offset += 2
+        remote_log_path, offset = _unpack_str(view, offset)
+        no_delete = struct.unpack_from("<?", view, offset)[0]
+        offset += 1
+        src_dir, offset = _unpack_str(view, offset)
+        dest_dir, offset = _unpack_str(view, offset)
+
+        file_lists: list[tuple[PAExecFileInfo, ...]] = []
+        for _ in range(2):
+            num_files = struct.unpack_from("<I", view, offset)[0]
+            offset += 4
+            files = []
+            for _ in range(num_files):
+                file_info, offset = PAExecFileInfo._unpack_from(view, offset)
+                files.append(file_info)
+            file_lists.append(tuple(files))
+
+        timeout_seconds = struct.unpack_from("<I", view, offset)[0]
+
+        return cls(
+            version=version,
+            processors=processors,
+            copy_files=copy_files,
+            force_copy=force_copy,
+            copy_if_newer_or_higher_ver=copy_if_newer_or_higher_ver,
+            asynchronous=asynchronous,
+            dont_load_profile=dont_load_profile,
+            interactive_session=interactive_session,
+            interactive=interactive,
+            run_elevated=run_elevated,
+            run_limited=run_limited,
+            password=password,
+            username=username,
+            use_system_account=use_system_account,
+            working_dir=working_dir,
+            show_ui_on_win_logon=show_ui_on_win_logon,
+            priority=ProcessPriority(priority),
+            executable=executable,
+            arguments=arguments,
+            disable_file_redirection=disable_file_redirection,
+            enable_debug=enable_debug,
+            remote_log_path=remote_log_path,
+            no_delete=no_delete,
+            src_dir=src_dir,
+            dest_dir=dest_dir,
+            src_files=file_lists[0],
+            dest_files=file_lists[1],
+            timeout_seconds=timeout_seconds,
+        )
 
 
-class PAExecFileInfo(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecFileInfo:
     """
     https://github.com/poweradminllc/PAExec/blob/master/stdafx.h#L59-L82
     class FileInfo
 
     Structure the contains information about a file to copy or move and is set
-    in PAExecSettingsBuffer. Like other PAExec messages, fields that take in a
-    string take in a utf-16-le encoded string as a bytes structure.
+    in PAExecSettingsBuffer. The filename is encoded as UTF-16-LE when packed.
     """
 
-    def __init__(self):
-        self.fields = {
-            "filename_len": IntField(size=4, default=lambda s: int(len(s["filename"]) / 2)),
-            "filename": BytesField(size=lambda s: s["filename_len"].get_value() * 2),
-            "file_last_write": DateTimeField(size=8),
-            "file_version_ls": IntField(size=4),
-            "file_version_ms": IntField(size=4),
-            "copy_file": BoolField(size=1),
-        }
-        super().__init__()
+    filename: str
+    file_last_write: datetime.datetime
+    file_version_ls: int = 0
+    file_version_ms: int = 0
+    copy_file: bool = False
+
+    def pack(self) -> bytes:
+        return (
+            _pack_str(self.filename)
+            + _pack_filetime(self.file_last_write)
+            + struct.pack("<II?", self.file_version_ls, self.file_version_ms, self.copy_file)
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecFileInfo:
+        return cls._unpack_from(memoryview(data), 0)[0]
+
+    @classmethod
+    def _unpack_from(cls, view: memoryview, offset: int) -> tuple[PAExecFileInfo, int]:
+        filename, offset = _unpack_str(view, offset)
+        file_last_write = _unpack_filetime(view[offset : offset + 8])
+        file_version_ls, file_version_ms, copy_file = struct.unpack_from("<II?", view, offset + 8)
+
+        info = cls(
+            filename=filename,
+            file_last_write=file_last_write,
+            file_version_ls=file_version_ls,
+            file_version_ms=file_version_ms,
+            copy_file=copy_file,
+        )
+        return info, offset + 17
 
 
-class PAExecStartBuffer(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecStartBuffer:
     """
     Can't find where this is explicitly defined but this is the buffer used in
     the PAExecMsg to start a remote process. On receipt of this message, the
     remote process will match the settings based on the unique_id passed in and
     start the process based on those settings.
 
-    The comp_name is a utf-16-le encoded string of the local hostname and
-    should match the host used in the service name.
+    The comp_name is the local hostname and should match the host used in the
+    service name. It is encoded as UTF-16-LE when packed.
     """
 
-    def __init__(self):
-        self.fields = {
-            "process_id": IntField(size=4),
-            "comp_name_length": IntField(size=4, default=lambda s: int(len(s["comp_name"]) / 2)),
-            "comp_name": BytesField(size=lambda s: s["comp_name_length"].get_value() * 2),
-        }
-        super().__init__()
+    process_id: int
+    comp_name: str
+
+    def pack(self) -> bytes:
+        return struct.pack("<I", self.process_id) + _pack_str(self.comp_name)
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecStartBuffer:
+        view = memoryview(data)
+        process_id = struct.unpack_from("<I", view, 0)[0]
+        comp_name = _unpack_str(view, 4)[0]
+        return cls(process_id=process_id, comp_name=comp_name)
 
 
-class PAExecReturnBuffer(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PAExecReturnBuffer:
     """
     The buffer used in the PAExecMsg that is sent by the remote service on
     completion of the remote process. It contains a single Int32 value that is
     the return code of the process.
     """
 
-    def __init__(self):
-        self.fields = {
-            "return_code": IntField(size=4),
-        }
-        super().__init__()
+    return_code: int
+
+    def pack(self) -> bytes:
+        return struct.pack("<I", self.return_code)
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PAExecReturnBuffer:
+        return cls(return_code=struct.unpack_from("<I", data, 0)[0])

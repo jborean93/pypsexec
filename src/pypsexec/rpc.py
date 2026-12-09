@@ -1,25 +1,20 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
-import struct
+from __future__ import annotations
 
-from smbprotocol.structure import (
-    BytesField,
-    EnumField,
-    FlagField,
-    IntField,
-    ListField,
-    Structure,
-    StructureField,
-    UuidField,
-)
+import dataclasses
+import enum
+import struct
+import typing as t
+import uuid
 
 from pypsexec.exceptions import (
     PDUException,
 )
 
 
-def parse_pdu(data):
+def parse_pdu(data: bytes | memoryview) -> _PDU:
     """
     Converts the raw byte string of PDU data into a *PDU() structure. If the
     type is invalid or unknown to pypsexec it will throw a PDUException.
@@ -27,24 +22,23 @@ def parse_pdu(data):
     :param data: The byte string returned in the buffer of the IOCTL response
     :return: *PDU() structure that is dependent on the type being parsed
     """
-    type = struct.unpack("<B", data[2:3])[0]  # third element is PType
-    known_types = {
-        PType.REQUEST: RequestPDU(),
-        PType.RESPONSE: ResponsePDU(),
-        PType.FAULT: FaultPDU(),
-        PType.BIND: BindPDU(),
-        PType.BIND_ACK: BindAckPDU(),
-        PType.BIND_NAK: BindNakPDU(),
+    ptype = struct.unpack_from("<B", data, 2)[0]  # third element is PType
+    known_types: dict[int, type[_PDU]] = {
+        PType.REQUEST: RequestPDU,
+        PType.RESPONSE: ResponsePDU,
+        PType.FAULT: FaultPDU,
+        PType.BIND: BindPDU,
+        PType.BIND_ACK: BindAckPDU,
+        PType.BIND_NAK: BindNakPDU,
     }
 
-    pdu = known_types.get(type, None)
-    if not pdu:
-        raise PDUException("Cannot parse PDU of type %s" % type)
-    pdu.unpack(data)
-    return pdu
+    pdu_type = known_types.get(ptype, None)
+    if not pdu_type:
+        raise PDUException("Cannot parse PDU of type %s" % ptype)
+    return pdu_type.unpack(data)
 
 
-class PFlags:
+class PFlags(enum.IntFlag):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagtcjh_28
 
@@ -61,7 +55,7 @@ class PFlags:
     PFC_OBJECT_UUID = 0x80
 
 
-class PType:
+class PType(enum.IntEnum):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm
 
@@ -90,21 +84,21 @@ class PType:
     ORPHANED = 19
 
 
-class IntegerCharacterRepresentation:
+class IntegerCharacterRepresentation(enum.IntEnum):
     ASCII_BIG_ENDIAN = 0x00
     ASCII_LITTLE_ENDIAN = 0x10
     EBCDIC_BIG_ENDIAN = 0x01
     EBCDIC_LITTLE_ENDIAN = 0x11
 
 
-class FloatingPointRepresentation:
+class FloatingPointRepresentation(enum.IntEnum):
     IEEE = 0x0
     VAX = 0x1
     CRAY = 0x2
     IBM = 0x3
 
 
-class ContextResult:
+class ContextResult(enum.IntEnum):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     p_cont_def_result_t
@@ -116,7 +110,7 @@ class ContextResult:
     NEGOTIATE_ACK = 3  # not in spec but in MS-RPCE 2.2.2.4
 
 
-class ResultReason:
+class ResultReason(enum.IntEnum):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     p_provider_reason_t
@@ -128,7 +122,7 @@ class ResultReason:
     LOCAL_LIMIT_EXCEEDED = 3
 
 
-class BindNakReason:
+class BindNakReason(enum.IntEnum):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     Reasons for rejection of an association are returned in the bind_nak PDU
@@ -144,7 +138,7 @@ class BindNakReason:
     NO_PSAP_AVAILABLE = 7
 
 
-class FaultStatus:
+class FaultStatus(enum.IntEnum):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/apdxe.htm#tagtcjh_43
     fault_status Parameter
@@ -202,78 +196,199 @@ class FaultStatus:
     NCA_S_FAULT_NDR = 0x000006F7
 
 
-class DataRepresentationFormat(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class DataRepresentationFormat:
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap14.htm#tagcjh_19
     """
 
-    def __init__(self):
-        self.fields = {
-            "integer_character": EnumField(
-                size=1,
-                enum_type=IntegerCharacterRepresentation,
-                default=IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN,
-            ),
-            "floating_point": EnumField(
-                size=1, enum_type=FloatingPointRepresentation, default=FloatingPointRepresentation.IEEE
-            ),
-            "reserved1": IntField(size=1),
-            "reserved2": IntField(size=1),
-        }
-        super().__init__()
+    integer_character: IntegerCharacterRepresentation = IntegerCharacterRepresentation.ASCII_LITTLE_ENDIAN
+    floating_point: FloatingPointRepresentation = FloatingPointRepresentation.IEEE
+
+    def pack(self) -> bytes:
+        return struct.pack("<BBBB", self.integer_character, self.floating_point, 0, 0)
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> t.Self:
+        integer_character, floating_point = struct.unpack_from("<BB", data, 0)
+        return cls(
+            integer_character=IntegerCharacterRepresentation(integer_character),
+            floating_point=FloatingPointRepresentation(floating_point),
+        )
 
 
-class SyntaxIdElement(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class SyntaxIdElement:
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     p_syntax_id_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "uuid": UuidField(little_endian=False),
-            "version": IntField(size=4),
-        }
-        super().__init__()
+    uuid: uuid.UUID
+    version: int = 0
+
+    def pack(self) -> bytes:
+        return self.uuid.bytes_le + struct.pack("<I", self.version)
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> t.Self:
+        return cls(
+            uuid=uuid.UUID(bytes_le=bytes(data[:16])),
+            version=struct.unpack_from("<I", data, 16)[0],
+        )
 
 
-class ContextElement(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ContextElement:
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     p_cont_elem_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "context_id": IntField(size=2),
-            "n_transfer_syn": IntField(size=1, default=lambda s: len(s["transfer_syntaxes"].get_value())),
-            "reserved": IntField(size=1),
-            "abstract_syntax": StructureField(structure_type=SyntaxIdElement),
-            "transfer_syntaxes": ListField(
-                list_type=StructureField(size=20, structure_type=SyntaxIdElement),
-                list_count=lambda s: s["n_transfer_syn"].get_value(),
-                size=lambda s: s["n_transfer_syn"].get_value() * 20,
-            ),
-        }
-        super().__init__()
+    context_id: int
+    abstract_syntax: SyntaxIdElement
+    transfer_syntaxes: tuple[SyntaxIdElement, ...] = ()
+
+    def pack(self) -> bytes:
+        return b"".join(
+            [
+                struct.pack("<HBB", self.context_id, len(self.transfer_syntaxes), 0),
+                self.abstract_syntax.pack(),
+                *(s.pack() for s in self.transfer_syntaxes),
+            ]
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> t.Self:
+        return cls._unpack_from(memoryview(data), 0)[0]
+
+    @classmethod
+    def _unpack_from(cls, view: memoryview, offset: int) -> tuple[t.Self, int]:
+        context_id, n_transfer_syn = struct.unpack_from("<HB", view, offset)
+        offset += 4
+        abstract_syntax = SyntaxIdElement.unpack(view[offset : offset + 20])
+        offset += 20
+
+        transfer_syntaxes = []
+        for _ in range(n_transfer_syn):
+            transfer_syntaxes.append(SyntaxIdElement.unpack(view[offset : offset + 20]))
+            offset += 20
+
+        elem = cls(
+            context_id=context_id,
+            abstract_syntax=abstract_syntax,
+            transfer_syntaxes=tuple(transfer_syntaxes),
+        )
+        return elem, offset
 
 
-class Result(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Result:
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     p_result_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "result": EnumField(size=2, enum_type=ContextResult),
-            "reason": EnumField(size=2, enum_type=ResultReason),
-            "transfer_syntax": StructureField(size=20, structure_type=SyntaxIdElement),
-        }
-        super().__init__()
+    result: ContextResult
+    reason: ResultReason
+    transfer_syntax: SyntaxIdElement
+
+    def pack(self) -> bytes:
+        return struct.pack("<HH", self.result, self.reason) + self.transfer_syntax.pack()
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> t.Self:
+        result, reason = struct.unpack_from("<HH", data, 0)
+        return cls(
+            result=ContextResult(result),
+            reason=ResultReason(reason),
+            transfer_syntax=SyntaxIdElement.unpack(data[4:24]),
+        )
 
 
-class BindPDU(Structure):
+_PDU_HEADER = struct.Struct("<BBBB4sHHI")
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _PDU:
+    """
+    http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagtcjh_28
+
+    The common header shared by all connection-oriented PDUs. The ptype is
+    defined by the subclass and frag_length/auth_length are calculated when
+    packing.
+    """
+
+    PTYPE: t.ClassVar[PType]
+
+    rpc_vers: int = 5
+    rpc_vers_minor: int = 0
+    pfx_flags: PFlags = PFlags(0)
+    packed_drep: DataRepresentationFormat = DataRepresentationFormat()
+    call_id: int = 0
+
+    def pack(self) -> bytes:
+        body, auth_verifier = self._pack_body()
+        frag_length = _PDU_HEADER.size + len(body) + len(auth_verifier)
+        header = _PDU_HEADER.pack(
+            self.rpc_vers,
+            self.rpc_vers_minor,
+            self.PTYPE,
+            self._get_pfx_flags(),
+            self.packed_drep.pack(),
+            frag_length,
+            len(auth_verifier),
+            self.call_id,
+        )
+        return header + body + auth_verifier
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> t.Self:
+        view = memoryview(data)
+        (
+            rpc_vers,
+            rpc_vers_minor,
+            ptype,
+            pfx_flags,
+            packed_drep,
+            frag_length,
+            auth_length,
+            call_id,
+        ) = _PDU_HEADER.unpack_from(view, 0)
+        if ptype != cls.PTYPE:
+            raise PDUException(f"Expecting PDU of type {cls.PTYPE.name} but got {ptype}")
+
+        flags = PFlags(pfx_flags)
+        auth_offset = frag_length - auth_length
+        body = cls._unpack_body(
+            view[_PDU_HEADER.size : auth_offset],
+            flags,
+            bytes(view[auth_offset:frag_length]),
+        )
+        return cls(
+            rpc_vers=rpc_vers,
+            rpc_vers_minor=rpc_vers_minor,
+            pfx_flags=flags,
+            packed_drep=DataRepresentationFormat.unpack(packed_drep),
+            call_id=call_id,
+            **body,
+        )
+
+    def _get_pfx_flags(self) -> PFlags:
+        return self.pfx_flags
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        """Returns the PDU body and auth_verifier bytes."""
+        raise NotImplementedError()  # pragma: no cover
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        """Returns the subclass specific field values as kwargs."""
+        raise NotImplementedError()  # pragma: no cover
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BindPDU(_PDU):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagtcjh_28
 
@@ -282,42 +397,51 @@ class BindPDU(Structure):
     rpcconn_bind_hdr_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1, default=0),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.BIND),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2, default=lambda s: len(s["auth_verifier"])),
-            "call_id": IntField(size=4),
-            "max_xmit_frag": IntField(size=2, default=4280),
-            "max_recv_frag": IntField(size=2, default=4280),
-            "assoc_group_id": IntField(size=4),
-            "n_context_elem": IntField(size=1, default=lambda s: len(s["context_elems"].get_value())),
-            "reserved": IntField(size=1),
-            "reserved2": IntField(size=2),
-            "context_elems": ListField(
-                list_count=lambda s: s["n_context_elem"].get_value(),
-                list_type=StructureField(structure_type=ContextElement),
-                unpack_func=lambda s, d: self._unpack_context_elems(s, d),
-            ),
-            "auth_verifier": BytesField(size=lambda s: s["auth_length"].get_value()),
-        }
-        super().__init__()
+    PTYPE = PType.BIND
 
-    def _unpack_context_elems(self, structure, data):
+    max_xmit_frag: int = 4280
+    max_recv_frag: int = 4280
+    assoc_group_id: int = 0
+    context_elems: tuple[ContextElement, ...] = ()
+    auth_verifier: bytes = b""
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = b"".join(
+            [
+                struct.pack(
+                    "<HHIBBH",
+                    self.max_xmit_frag,
+                    self.max_recv_frag,
+                    self.assoc_group_id,
+                    len(self.context_elems),
+                    0,
+                    0,
+                ),
+                *(e.pack() for e in self.context_elems),
+            ]
+        )
+        return body, self.auth_verifier
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        max_xmit_frag, max_recv_frag, assoc_group_id, n_context_elem = struct.unpack_from("<HHIB", body, 0)
+        offset = 12
         context_elems = []
-        while data != b"":
-            context_elem = ContextElement()
-            data = context_elem.unpack(data)
-            context_elems.append(context_elem)
+        for _ in range(n_context_elem):
+            elem, offset = ContextElement._unpack_from(body, offset)
+            context_elems.append(elem)
 
-        return context_elems
+        return {
+            "max_xmit_frag": max_xmit_frag,
+            "max_recv_frag": max_recv_frag,
+            "assoc_group_id": assoc_group_id,
+            "context_elems": tuple(context_elems),
+            "auth_verifier": auth_verifier,
+        }
 
 
-class BindAckPDU(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BindAckPDU(_PDU):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagtcjh_28
 
@@ -325,148 +449,205 @@ class BindAckPDU(Structure):
     A BIND ACK PDU message
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.BIND_ACK),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2, default=lambda s: len(s["auth_verifier"])),
-            "call_id": IntField(size=4),
-            "max_xmit_frag": IntField(size=2),
-            "max_recv_frag": IntField(size=2),
-            "assoc_group_id": IntField(size=4),
-            "sec_addr_len": IntField(size=2, default=lambda s: len(s["sec_addr"])),
-            "sec_addr": BytesField(size=lambda s: s["sec_addr_len"].get_value()),
-            "pad2": BytesField(size=lambda s: self._pad2_size(s), default=lambda s: b"\x00" * self._pad2_size(s)),
-            "n_results": IntField(size=1, default=lambda s: len(s["results"].get_value())),
-            "reserved": IntField(size=1),
-            "reserved2": IntField(size=2),
-            "results": ListField(
-                list_count=lambda s: s["n_results"].get_value(),
-                list_type=StructureField(size=24, structure_type=Result),
-            ),
-            "auth_verifier": BytesField(size=lambda s: s["auth_length"].get_value()),
+    PTYPE = PType.BIND_ACK
+
+    max_xmit_frag: int = 0
+    max_recv_frag: int = 0
+    assoc_group_id: int = 0
+    sec_addr: bytes = b""
+    results: tuple[Result, ...] = ()
+    auth_verifier: bytes = b""
+
+    @staticmethod
+    def _pad2_size(sec_addr_len: int) -> int:
+        # pad2 aligns the results list to a 4 byte boundary from the start of
+        # the PDU, 26 is the size of the header and fields before sec_addr.
+        return -(26 + sec_addr_len) % 4
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = b"".join(
+            [
+                struct.pack(
+                    "<HHIH",
+                    self.max_xmit_frag,
+                    self.max_recv_frag,
+                    self.assoc_group_id,
+                    len(self.sec_addr),
+                ),
+                self.sec_addr,
+                b"\x00" * self._pad2_size(len(self.sec_addr)),
+                struct.pack("<BBH", len(self.results), 0, 0),
+                *(r.pack() for r in self.results),
+            ]
+        )
+        return body, self.auth_verifier
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        max_xmit_frag, max_recv_frag, assoc_group_id, sec_addr_len = struct.unpack_from("<HHIH", body, 0)
+        offset = 10
+        sec_addr = bytes(body[offset : offset + sec_addr_len])
+        offset += sec_addr_len + cls._pad2_size(sec_addr_len)
+
+        n_results = struct.unpack_from("<B", body, offset)[0]
+        offset += 4
+        results = []
+        for _ in range(n_results):
+            results.append(Result.unpack(body[offset : offset + 24]))
+            offset += 24
+
+        return {
+            "max_xmit_frag": max_xmit_frag,
+            "max_recv_frag": max_recv_frag,
+            "assoc_group_id": assoc_group_id,
+            "sec_addr": sec_addr,
+            "results": tuple(results),
+            "auth_verifier": auth_verifier,
         }
-        super().__init__()
-
-    def _pad2_size(self, structure):
-        sec_addr_size = 2 + len(structure["sec_addr"])
-
-        mod = sec_addr_size % 8
-        return 8 - mod if sec_addr_size > 8 else mod
 
 
-class BindNakPDU(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BindNakPDU(_PDU):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     rpcconn_bind_nak_hdr_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.BIND_NAK),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2),
-            "call_id": IntField(size=4),
-            "provider_reject_reason": EnumField(size=2, enum_type=BindNakReason),
-            "n_protocols": IntField(size=1, default=lambda s: len(s["p_protocols"].get_value())),
-            "p_protocols": ListField(list_type=IntField(size=2), list_count=lambda s: s["n_protocols"].get_value()),
+    PTYPE = PType.BIND_NAK
+
+    provider_reject_reason: BindNakReason = BindNakReason.REASON_NOT_SPECIFIED
+    p_protocols: tuple[int, ...] = ()
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = struct.pack(
+            f"<HB{len(self.p_protocols)}H",
+            self.provider_reject_reason,
+            len(self.p_protocols),
+            *self.p_protocols,
+        )
+        return body, b""
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        provider_reject_reason, n_protocols = struct.unpack_from("<HB", body, 0)
+        return {
+            "provider_reject_reason": BindNakReason(provider_reject_reason),
+            "p_protocols": struct.unpack_from(f"<{n_protocols}H", body, 3),
         }
-        super().__init__()
 
 
-class FaultPDU(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class FaultPDU(_PDU):
     """
     http://pubs.opengroup.org/onlinepubs/9629399/chap12.htm#tagcjh_17_06_03
     rpcconn_fault_hdr_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.FAULT),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2),
-            "call_id": IntField(size=4),
-            "alloc_hint": IntField(size=4),
-            "p_cont_id": IntField(size=2),
-            "cancel_count": IntField(size=1),
-            "reserved": IntField(size=1),
-            "status": EnumField(size=4, enum_type=FaultStatus, enum_strict=False),
+    PTYPE = PType.FAULT
+
+    alloc_hint: int = 0
+    p_cont_id: int = 0
+    cancel_count: int = 0
+    status: FaultStatus | int = 0
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = struct.pack("<IHBBI", self.alloc_hint, self.p_cont_id, self.cancel_count, 0, self.status)
+        return body, b""
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        alloc_hint, p_cont_id, cancel_count, _, status = struct.unpack_from("<IHBBI", body, 0)
+
+        # The status can be any Win32 error code, not just the known ones.
+        try:
+            status = FaultStatus(status)
+        except ValueError:
+            pass
+
+        return {
+            "alloc_hint": alloc_hint,
+            "p_cont_id": p_cont_id,
+            "cancel_count": cancel_count,
+            "status": status,
         }
-        super().__init__()
 
 
-class RequestPDU(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class RequestPDU(_PDU):
     """
     rpcconn_request_hdr_t
+
+    The PFC_OBJECT_UUID flag is automatically set when object is specified.
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.REQUEST),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2, default=lambda s: len(s["auth_verifier"])),
-            "call_id": IntField(size=4),
-            "alloc_hint": IntField(size=4),
-            "cont_id": IntField(size=2),
-            "opnum": IntField(size=2),
-            "object": BytesField(size=lambda s: 16 if s["pfx_flags"].has_flag(PFlags.PFC_OBJECT_UUID) else 0),
-            "stub_data": BytesField(size=lambda s: self._get_stub_data_size(s)),
-            "auth_verifier": BytesField(size=lambda s: s["auth_length"].get_value()),
+    PTYPE = PType.REQUEST
+
+    alloc_hint: int = 0
+    cont_id: int = 0
+    opnum: int = 0
+    object: uuid.UUID | None = None
+    stub_data: bytes = b""
+    auth_verifier: bytes = b""
+
+    def _get_pfx_flags(self) -> PFlags:
+        if self.object is not None:
+            return self.pfx_flags | PFlags.PFC_OBJECT_UUID
+        return self.pfx_flags
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = b"".join(
+            [
+                struct.pack("<IHH", self.alloc_hint, self.cont_id, self.opnum),
+                self.object.bytes_le if self.object is not None else b"",
+                self.stub_data,
+            ]
+        )
+        return body, self.auth_verifier
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        alloc_hint, cont_id, opnum = struct.unpack_from("<IHH", body, 0)
+        offset = 8
+        obj = None
+        if pfx_flags & PFlags.PFC_OBJECT_UUID:
+            obj = uuid.UUID(bytes_le=bytes(body[offset : offset + 16]))
+            offset += 16
+
+        return {
+            "alloc_hint": alloc_hint,
+            "cont_id": cont_id,
+            "opnum": opnum,
+            "object": obj,
+            "stub_data": bytes(body[offset:]),
+            "auth_verifier": auth_verifier,
         }
-        super().__init__()
-
-    def _get_stub_data_size(self, structure):
-        total_size = structure["frag_length"].get_value()
-        fixed_size = 24
-        object_size = len(structure["object"])
-        auth_size = len(structure["auth_verifier"])
-
-        return total_size - fixed_size - object_size - auth_size
 
 
-class ResponsePDU(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ResponsePDU(_PDU):
     """
     rpcconn_response_hdr_t
     """
 
-    def __init__(self):
-        self.fields = {
-            "rpc_vers": IntField(size=1, default=5),
-            "rpc_vers_minor": IntField(size=1),
-            "ptype": EnumField(size=1, enum_type=PType, default=PType.RESPONSE),
-            "pfx_flags": FlagField(size=1, flag_type=PFlags),
-            "packed_drep": StructureField(size=4, structure_type=DataRepresentationFormat),
-            "frag_length": IntField(size=2, default=lambda s: len(s)),
-            "auth_length": IntField(size=2, default=lambda s: len(s["auth_verifier"])),
-            "call_id": IntField(size=4),
-            "alloc_hint": IntField(size=4),
-            "cont_id": IntField(size=2),
-            "cancel_count": IntField(size=1),
-            "reserved": IntField(size=1),
-            "stub_data": BytesField(size=lambda s: self._get_stub_data_size(s)),
-            "auth_verifier": BytesField(size=lambda s: s["auth_length"].get_value()),
+    PTYPE = PType.RESPONSE
+
+    alloc_hint: int = 0
+    cont_id: int = 0
+    cancel_count: int = 0
+    stub_data: bytes = b""
+    auth_verifier: bytes = b""
+
+    def _pack_body(self) -> tuple[bytes, bytes]:
+        body = struct.pack("<IHBB", self.alloc_hint, self.cont_id, self.cancel_count, 0) + self.stub_data
+        return body, self.auth_verifier
+
+    @classmethod
+    def _unpack_body(cls, body: memoryview, pfx_flags: PFlags, auth_verifier: bytes) -> dict[str, t.Any]:
+        alloc_hint, cont_id, cancel_count = struct.unpack_from("<IHB", body, 0)
+        return {
+            "alloc_hint": alloc_hint,
+            "cont_id": cont_id,
+            "cancel_count": cancel_count,
+            "stub_data": bytes(body[8:]),
+            "auth_verifier": auth_verifier,
         }
-        super().__init__()
-
-    def _get_stub_data_size(self, structure):
-        total_size = structure["frag_length"].get_value()
-        fixed_size = 24
-        auth_size = structure["auth_length"].get_value()
-
-        return total_size - fixed_size - auth_size

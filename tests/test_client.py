@@ -62,12 +62,6 @@ class TestClient:
         assert isinstance(client.pid, int)
         assert isinstance(client.current_host, str)
 
-    def test_encode_string(self):
-        client = Client("server", "username", "password")
-        expected = "string".encode("utf-16-le")
-        actual = client._encode_string("string")
-        assert actual == expected
-
     def test_empty_blank_queue(self):
         client = Client("server", "username", "password")
         queue = Queue()
@@ -107,7 +101,8 @@ class TestClient:
 # these are the functional, they only run in the presence of env vars
 class TestClientFunctional:
     @pytest.fixture(scope="class")
-    def client(self):
+    @classmethod
+    def client(cls):
         server = os.environ.get("PYPSEXEC_SERVER", None)
         username = os.environ.get("PYPSEXEC_USERNAME", None)
         password = os.environ.get("PYPSEXEC_PASSWORD", None)

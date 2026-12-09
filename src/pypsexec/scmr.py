@@ -1,8 +1,11 @@
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
+import dataclasses
+import enum
 import logging
 import struct
+import typing as t
 import uuid
 
 from smbprotocol.connection import (
@@ -25,12 +28,6 @@ from smbprotocol.open import (
     Open,
     ShareAccess,
 )
-from smbprotocol.structure import (
-    EnumField,
-    FlagField,
-    IntField,
-    Structure,
-)
 from smbprotocol.tree import (
     TreeConnect,
 )
@@ -43,7 +40,6 @@ from pypsexec.rpc import (
     BindAckPDU,
     BindPDU,
     ContextElement,
-    DataRepresentationFormat,
     PDUException,
     PFlags,
     RequestPDU,
@@ -99,7 +95,7 @@ class DesiredAccess:
     SC_MANAGER_MODIFY_BOOT_CONFIG = 0x00000020
 
 
-class ServiceType:
+class ServiceType(enum.IntFlag):
     """
     https://msdn.microsoft.com/en-us/library/cc245925.aspx
     dwServiceType
@@ -140,7 +136,7 @@ class ErrorControl:
     SERVICE_ERROR_CRITICAL = 0x00000003
 
 
-class CurrentState:
+class CurrentState(enum.IntEnum):
     """
     https://msdn.microsoft.com/en-us/library/cc245911.aspx
     dwCurrentState
@@ -156,7 +152,7 @@ class CurrentState:
     SERVICE_STOPPED = 0x00000001
 
 
-class ControlsAccepted:
+class ControlsAccepted(enum.IntFlag):
     """
     https://msdn.microsoft.com/en-us/library/cc245911.aspx
     dwControlsAccepted
@@ -222,7 +218,8 @@ class ScmrReturnValues:
     ERROR_SHUTDOWN_IN_PROGRESS = 1115
 
 
-class ServiceStatus(Structure):
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ServiceStatus:
     """
     [MS-SCMR] 2.2.47 SERVICE_STATUS
     https://msdn.microsoft.com/en-us/library/cc245911.aspx
@@ -230,17 +227,47 @@ class ServiceStatus(Structure):
     Defines Information about a service
     """
 
-    def __init__(self):
-        self.fields = {
-            "service_type": FlagField(size=4, flag_type=ServiceType, flag_strict=False),
-            "current_state": EnumField(size=4, enum_type=CurrentState),
-            "controls_accepted": FlagField(size=4, flag_type=ControlsAccepted, flag_strict=False),
-            "win32_exit_code": IntField(size=4),
-            "service_specified_exit_code": IntField(size=4),
-            "check_point": IntField(size=4),
-            "wait_hint": IntField(size=4),
-        }
-        super().__init__()
+    _STRUCT: t.ClassVar[struct.Struct] = struct.Struct("<7I")
+
+    service_type: ServiceType
+    current_state: CurrentState
+    controls_accepted: ControlsAccepted
+    win32_exit_code: int = 0
+    service_specified_exit_code: int = 0
+    check_point: int = 0
+    wait_hint: int = 0
+
+    def pack(self) -> bytes:
+        return self._STRUCT.pack(
+            self.service_type,
+            self.current_state,
+            self.controls_accepted,
+            self.win32_exit_code,
+            self.service_specified_exit_code,
+            self.check_point,
+            self.wait_hint,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> "ServiceStatus":
+        (
+            service_type,
+            current_state,
+            controls_accepted,
+            win32_exit_code,
+            service_specified_exit_code,
+            check_point,
+            wait_hint,
+        ) = cls._STRUCT.unpack_from(data, 0)
+        return cls(
+            service_type=ServiceType(service_type),
+            current_state=CurrentState(current_state),
+            controls_accepted=ControlsAccepted(controls_accepted),
+            win32_exit_code=win32_exit_code,
+            service_specified_exit_code=service_specified_exit_code,
+            check_point=check_point,
+            wait_hint=wait_hint,
+        )
 
 
 class Service:
@@ -391,30 +418,10 @@ class SCMRApi:
         )
 
         # we need to bind svcctl to SCManagerW over DCE/RPC
-        bind = BindPDU()
-        bind["pfx_flags"].set_flag(PFlags.PFC_FIRST_FRAG)
-        bind["pfx_flags"].set_flag(PFlags.PFC_LAST_FRAG)
-        bind["packed_drep"] = DataRepresentationFormat()
-        bind["call_id"] = self.call_id
-        self.call_id += 1
-
-        context_ndr = ContextElement()
-        context_ndr["context_id"] = 0
-        context_ndr["abstract_syntax"] = SyntaxIdElement()
-        context_ndr["abstract_syntax"]["uuid"] = uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
-        context_ndr["abstract_syntax"]["version"] = 2
+        svcctl_syntax = SyntaxIdElement(uuid=uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003"), version=2)
 
         # https://msdn.microsoft.com/en-us/library/cc243843.aspx
-        ndr_syntax = SyntaxIdElement()
-        ndr_syntax["uuid"] = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860")
-        ndr_syntax["version"] = 2
-        context_ndr["transfer_syntaxes"] = [ndr_syntax]
-
-        context_bind = ContextElement()
-        context_bind["context_id"] = 1
-        context_bind["abstract_syntax"] = SyntaxIdElement()
-        context_bind["abstract_syntax"]["uuid"] = uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
-        context_bind["abstract_syntax"]["version"] = 2
+        ndr_syntax = SyntaxIdElement(uuid=uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860"), version=2)
 
         # https://msdn.microsoft.com/en-us/library/cc243715.aspx
         # uuid prefix = 6CB71C2C-9812-4540
@@ -424,12 +431,17 @@ class SCMRApi:
         # SecurityContextMultiplexingSupported = 0x01
         # KeepConnectionOnOrphanSupported = 0x02
         # version number is 1
-        bind_syntax = SyntaxIdElement()
-        bind_syntax["uuid"] = b"\x2c\x1c\xb7\x6c\x12\x98\x40\x45\x03\x00\x00\x00\x00\x00\x00\x00"
-        bind_syntax["version"] = 1
-        context_bind["transfer_syntaxes"] = [bind_syntax]
+        bind_syntax = SyntaxIdElement(uuid=uuid.UUID("6cb71c2c-9812-4540-0300-000000000000"), version=1)
 
-        bind["context_elems"] = [context_ndr, context_bind]
+        bind = BindPDU(
+            pfx_flags=PFlags.PFC_FIRST_FRAG | PFlags.PFC_LAST_FRAG,
+            call_id=self.call_id,
+            context_elems=(
+                ContextElement(context_id=0, abstract_syntax=svcctl_syntax, transfer_syntaxes=(ndr_syntax,)),
+                ContextElement(context_id=1, abstract_syntax=svcctl_syntax, transfer_syntaxes=(bind_syntax,)),
+            ),
+        )
+        self.call_id += 1
         bind_data = bind.pack()
 
         log.info("Sending bind request to svcctl")
@@ -471,10 +483,7 @@ class SCMRApi:
         return_code = struct.unpack("<i", res[-4:])[0]
         self._parse_error(return_code, "RControlService")
 
-        service_status = ServiceStatus()
-        service_status.unpack(res[:-4])
-
-        return service_status
+        return ServiceStatus.unpack(res[:-4])
 
     def delete_service(self, service_handle):
         # https://msdn.microsoft.com/en-us/library/cc245926.aspx
@@ -492,10 +501,7 @@ class SCMRApi:
         return_code = struct.unpack("<i", res[-4:])[0]
         self._parse_error(return_code, "RQueryServiceStatus")
 
-        service_status = ServiceStatus()
-        service_status.unpack(res[:-4])
-
-        return service_status
+        return ServiceStatus.unpack(res[:-4])
 
     def enum_services_status_w(self, server_handle, service_type, service_state):
         """
@@ -563,10 +569,9 @@ class SCMRApi:
         for i in range(0, services_returned):
             name_offset = struct.unpack("<i", data[offset : 4 + offset])[0]
             disp_offset = struct.unpack("<i", data[4 + offset : 8 + offset])[0]
-            service_status = ServiceStatus()
             service_name = extract_unicode(data[name_offset + 4 :])
             display_name = extract_unicode(data[disp_offset + 4 :])
-            service_status.unpack(data[offset + 8 :])
+            service_status = ServiceStatus.unpack(data[offset + 8 :])
 
             service_info = {
                 "display_name": display_name,
@@ -574,7 +579,7 @@ class SCMRApi:
                 "service_status": service_status,
             }
             services.append(service_info)
-            offset += 8 + len(service_status)
+            offset += 8 + ServiceStatus._STRUCT.size
 
         return services
 
@@ -669,22 +674,20 @@ class SCMRApi:
         return tag_id, service_handle
 
     def _invoke(self, function_name, opnum, data):
-        req = RequestPDU()
-        req["pfx_flags"].set_flag(PFlags.PFC_FIRST_FRAG)
-        req["pfx_flags"].set_flag(PFlags.PFC_LAST_FRAG)
-        req["packed_drep"] = DataRepresentationFormat()
-        req["call_id"] = self.call_id
+        req = RequestPDU(
+            pfx_flags=PFlags.PFC_FIRST_FRAG | PFlags.PFC_LAST_FRAG,
+            call_id=self.call_id,
+            opnum=opnum,
+            stub_data=data,
+        )
         self.call_id += 1
-
-        req["opnum"] = opnum
-        req["stub_data"] = data
 
         ioctl_request = SMB2IOCTLRequest()
         ioctl_request["ctl_code"] = CtlCode.FSCTL_PIPE_TRANSCEIVE
         ioctl_request["file_id"] = self.handle.file_id
         ioctl_request["max_output_response"] = 1024
         ioctl_request["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
-        ioctl_request["buffer"] = req
+        ioctl_request["buffer"] = req.pack()
 
         session_id = self.tree.session.session_id
         tree_id = self.tree.tree_connect_id
@@ -704,7 +707,7 @@ class SCMRApi:
         pdu_resp = parse_pdu(data)
         if not isinstance(pdu_resp, ResponsePDU):
             raise PDUException("Expecting ResponsePDU for opnum %d response but got: %s" % (opnum, str(pdu_resp)))
-        return pdu_resp["stub_data"].get_value()
+        return pdu_resp.stub_data
 
     def _parse_error(self, return_code, function_name):
         error_string = "ERROR_UNKNOWN"
