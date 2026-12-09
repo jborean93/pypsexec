@@ -336,6 +336,41 @@ class TestClient:
         monkeypatch.setattr("pypsexec._pipe.open_pipe", open_output_pipe)
         return main_pipe
 
+    @pytest.mark.parametrize("stdin", [None, b"input", lambda: iter([b"input1", b"input2"])])
+    def test_proc_stdin_closed_before_waiting_for_process(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None,
+    ) -> None:
+        client = Client("server", "username", "password")
+        main_pipe = self._mock_run(monkeypatch, client)
+        input_pipe = mock.MagicMock()
+        monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock(return_value=input_pipe))
+
+        manager = mock.MagicMock()
+        manager.attach_mock(input_pipe.write, "stdin_write")
+        manager.attach_mock(input_pipe.close, "stdin_close")
+        manager.attach_mock(main_pipe.read, "main_read")
+
+        actual = client.run_executable("whoami", stdin=stdin)
+        assert actual == (b"", b"", 0)
+
+        calls = [name for name, _args, _kwargs in manager.mock_calls]
+        # The first main_read is the PAExec settings ack, the second waits for the process to exit.
+        assert calls.count("stdin_close") == 1
+        assert calls[-2:] == ["stdin_close", "main_read"]
+
+    def test_proc_stdin_closed_on_write_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client)
+        input_pipe = mock.MagicMock()
+        input_pipe.write.side_effect = _pipe_exception(NtStatus.STATUS_ACCESS_DENIED)
+        monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock(return_value=input_pipe))
+
+        with pytest.raises(SMBResponseException):
+            client.run_executable("whoami", stdin=b"input")
+        input_pipe.close.assert_called_once_with()
+
     def test_proc_capture_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = Client("server", "username", "password")
         self._mock_run(monkeypatch, client, stdout=[b"out1", b"out2"], stderr=[b"err"], rc=5)
@@ -657,6 +692,43 @@ class TestClientFunctional:
         actual = client.run_executable("powershell.exe", arguments="-", stdin=stdin_generator)
         assert actual[0] == b"input1\ninput2\n"
         assert actual[1] == b""
+        assert actual[2] == 0
+        time.sleep(1)
+
+    def test_proc_reading_stdin_without_input(self, client: Client) -> None:
+        # Would block until the timeout if stdin was not closed, the timeout is so the test fails instead of hanging.
+        actual = client.run_executable(
+            "powershell.exe",
+            arguments='-Command "@($input).Count"',
+            timeout_seconds=30,
+        )
+        assert actual[0] == b"0\r\n"
+        assert actual[1] == b""
+        assert actual[2] == 0
+        time.sleep(1)
+
+    def test_proc_reading_stdin_after_input(self, client: Client) -> None:
+        actual = client.run_executable(
+            "powershell.exe",
+            arguments="-Command \"$input | ForEach-Object { 'got ' + $_ }\"",
+            stdin=b"line1\r\nline2\r\n",
+            timeout_seconds=30,
+        )
+        assert actual[0] == b"got line1\r\ngot line2\r\n"
+        assert actual[1] == b""
+        assert actual[2] == 0
+        time.sleep(1)
+
+    def test_proc_large_stdin_read_after_close(self, client: Client) -> None:
+        # More than the named pipe buffer, data still buffered when our end is closed must still reach the process.
+        data = b"a" * 1023 + b"\n"
+        actual = client.run_executable(
+            "cmd.exe",
+            arguments='/c find /c /v ""',
+            stdin=data * 4096,
+            timeout_seconds=60,
+        )
+        assert actual[0] == b"4096\r\n"
         assert actual[2] == 0
         time.sleep(1)
 

@@ -4,3 +4,5 @@
 # Partial stubs for the smbprotocol APIs pypsexec uses, until smbprotocol ships
 # its own type information. Modules without a stub here are inferred from the
 # smbprotocol source.
+
+MAX_PAYLOAD_SIZE: int
