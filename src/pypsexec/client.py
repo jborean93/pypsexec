@@ -130,8 +130,9 @@ class Client:
         self.port = port
         self.pid = os.getpid()
         self.current_host = socket.gethostname()
-        self.connection = Connection(uuid.uuid4(), server, port)
-        self.session = Session(self.connection, username, password, require_encryption=encrypt)
+        self._username = username
+        self._password = password
+        self._encrypt = encrypt
 
         self.service_id = service_id
         self.service_name = f"PAExec-{service_id}"
@@ -148,8 +149,28 @@ class Client:
         self._stdin_pipe_name = f"PaExecIn{self._comp_name}{self.pid}"
         self._unique_id = get_unique_id(self.pid, self._comp_name)
         log.info("Generated unique ID for PyPsexec Client: %d" % self._unique_id)
-        self._service = Service(self.service_name, self.session)
         self._service_created = False
+        self._session, self._service = self._create_smb_objects()
+
+    @property
+    def connection(self) -> Connection:
+        """Deprecated: the smbprotocol Connection used by the client."""
+        warnings.warn(
+            "Client.connection is deprecated and will be removed in a future version",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._session.connection
+
+    @property
+    def session(self) -> Session:
+        """Deprecated: the smbprotocol Session used by the client."""
+        warnings.warn(
+            "Client.session is deprecated and will be removed in a future version",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._session
 
     def __enter__(self) -> t.Self:
         try:
@@ -176,10 +197,15 @@ class Client:
             self.disconnect()
 
     def connect(self, timeout: int = 60) -> None:
+        if self._session.connection.transport is not None:
+            # The connection has been used before, i.e. this is a reconnect
+            # after disconnect() or a failed connect(), so cannot be reused.
+            self._session, self._service = self._create_smb_objects()
+
         log.info("Setting up SMB Connection to %s:%d" % (self.server, self.port))
-        self.connection.connect(timeout=timeout)
+        self._session.connection.connect(timeout=timeout)
         log.info("Authenticating SMB Session")
-        self.session.connect()
+        self._session.connect()
         log.info("Opening handle to SCMR and PAExec service")
         self._service.open()
 
@@ -190,9 +216,9 @@ class Client:
         finally:
             # The transport is only created in connect(), skip if the client
             # was never connected or the connection failed before it was set.
-            if self.connection.transport is not None:
+            if self._session.connection.transport is not None:
                 log.info("Closing SMB Connection")
-                self.connection.disconnect(close=False)
+                self._session.connection.disconnect(close=False)
 
     def create_service(self) -> None:
         # check if the service exists and delete it
@@ -200,7 +226,7 @@ class Client:
         self._service.delete()
 
         # copy across the PAExec payload to C:\Windows\
-        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self._session, r"\\%s\ADMIN$" % self.server)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
         paexec_file = Open(smb_tree, self._exe_file)
@@ -218,7 +244,7 @@ class Client:
         self._service_created = True
         log.info("Creating PAExec executable at %s\\%s" % (smb_tree.share_name, self._exe_file))
         # max_write_size is set by connect(), which _service.delete() above already required.
-        for data, o in paexec_out_stream(t.cast(int, self.connection.max_write_size)):
+        for data, o in paexec_out_stream(t.cast(int, self._session.connection.max_write_size)):
             paexec_file.write(data, o)
         log.debug("Closing open to PAExec file")
         paexec_file.close(False)
@@ -244,7 +270,7 @@ class Client:
         self._service.delete()
 
         # delete the PAExec executable
-        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self._session, r"\\%s\ADMIN$" % self.server)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
         log.info("Creating open to PAExec file with delete on close flags")
@@ -268,11 +294,11 @@ class Client:
         )
         for service in services:
             if service["service_name"].lower().startswith("paexec"):
-                svc = Service(service["service_name"], self.session)
+                svc = Service(service["service_name"], self._session)
                 svc.open()
                 svc.delete()
 
-        smb_tree = TreeConnect(self.session, r"\\%s\ADMIN$" % self.connection.server_name)
+        smb_tree = TreeConnect(self._session, r"\\%s\ADMIN$" % self.server)
         smb_tree.connect()
 
         share = Open(smb_tree, "")
@@ -291,8 +317,8 @@ class Client:
             "PAExec-*.exe", FileInformationClass.FILE_NAMES_INFORMATION, send=False
         )
         close_msg, close_recv = share.close(False, send=False)
-        create_req, query_req, close_req = self.connection.send_compound(
-            [create_msg, query_msg, close_msg], self.session.session_id, smb_tree.tree_connect_id, related=True
+        create_req, query_req, close_req = self._session.connection.send_compound(
+            [create_msg, query_msg, close_msg], self._session.session_id, smb_tree.tree_connect_id, related=True
         )
         # receive response for open and close
         create_recv(create_req)
@@ -641,7 +667,7 @@ class Client:
         log.debug("Making sure PAExec service is running")
         self._service.start()
 
-        smb_tree = TreeConnect(self.session, r"\\%s\IPC$" % self.connection.server_name)
+        smb_tree = TreeConnect(self._session, r"\\%s\IPC$" % self.server)
         log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
 
@@ -810,6 +836,15 @@ class Client:
         log.debug("RC: %d" % return_code)
         return stdout_out, stderr_out, return_code
 
+    def _create_smb_objects(self) -> tuple[Session, Service]:
+        # The smbprotocol Connection and Session objects keep the protocol
+        # state like the message sequence window and session keys so cannot
+        # be reused after a disconnect. A fresh set is needed for each new
+        # connection. The connection is accessed through the session.
+        connection = Connection(uuid.uuid4(), self.server, self.port)
+        session = Session(connection, self._username, self._password, require_encryption=self._encrypt)
+        return session, Service(self.service_name, session)
+
     def _empty_queue(self, queue: Queue[bytes]) -> bytes:
         data = b""
         while True:
@@ -832,8 +867,8 @@ class Client:
             send=False,
         )
         close_msg, close_recv = file_open.close(get_attributes=False, send=False)
-        create_req, close_req = self.connection.send_compound(
-            [create_msg, close_msg], sid=self.session.session_id, tid=tree.tree_connect_id, related=True
+        create_req, close_req = self._session.connection.send_compound(
+            [create_msg, close_msg], sid=self._session.session_id, tid=tree.tree_connect_id, related=True
         )
         # remove the responses from the SMB outstanding requests
         create_recv(create_req)

@@ -32,6 +32,9 @@
     * An invalid `stdin` value now raises a `TypeError` before the process is started
 * Fixed sending large `stdin` input failing with `Request requires X credits but only Y credits are available`, the input is now split into writes that fit in the credits available on the connection
 * Added type annotations to the public API and a `py.typed` marker so type checkers use them
+* Fixed `connect()` failing with `SMBConnectionClosed` when reconnecting a `Client` after `disconnect()`, a new SMB connection and session are now created on each reconnect
+* The `Client.connection` and `Client.session` attributes are deprecated and will be removed in a future version, they are now read only
+    * They are internal details of the client and are replaced when reconnecting so should not be relied on
 
 ## 0.3.0 - 2021-10-22
 
