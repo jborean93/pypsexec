@@ -59,6 +59,17 @@ class BinaryWriter(t.Protocol):
     def write(self, data: bytes, /) -> object: ...
 
 
+class BinaryReader(t.Protocol):
+    """An object with a read(size) method, like io.BytesIO or a file opened in binary mode, to read stdin from.
+
+    The object is read until read() returns an empty byte string. If the object also has a read1(size) method it is
+    used instead so the data is sent as soon as it is available rather than waiting for size bytes to be buffered.
+    read1() is optional so it is not part of the protocol.
+    """
+
+    def read(self, size: int, /) -> bytes: ...
+
+
 def open_pipe(tree: TreeConnect, name: str, access_mask: int, fsctl_wait: bool = False) -> Open:
     """
     Opened the requested pipe with the access mask specified. Will attempt
@@ -174,6 +185,14 @@ class InputPipe:
             request = self.connection.send(write_msg, sid=self.sid, tid=self.tid, credit_request=credit_request)
             write_resp_func(request)
             offset += len(chunk)
+
+    def write_from(self, reader: BinaryReader) -> None:
+        """Writes the data read from reader until it returns an empty byte string (EOF)."""
+        log.info("Sending reader bytes to Input Named Pipe: %s" % self.name)
+        read: c.Callable[[int], bytes] = getattr(reader, "read1", None) or reader.read
+        size = self.connection.max_write_size or MAX_PAYLOAD_SIZE
+        while data := read(size):
+            self.write(data)
 
     def _next_write_size(self) -> tuple[int, int | None]:
         """Get the size of the next write and the credits to request with it.

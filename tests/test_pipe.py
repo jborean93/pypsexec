@@ -318,6 +318,44 @@ class TestInputPipe:
         assert [len(w) for w in written] == [65536, 65536, 1]
         assert connection.send.call_args.kwargs["credit_request"] is None
 
+    def test_write_from_reader(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = bytes(i % 256 for i in range(3 * 65536 + 5))
+        input_pipe, _, written = self._setup(monkeypatch, [100] * 10, max_write_size=65536)
+        input_pipe.write_from(io.BytesIO(data))
+        assert [len(w) for w in written] == [65536, 65536, 65536, 5]
+        assert b"".join(written) == data
+
+    def test_write_from_empty_reader(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        input_pipe, connection, written = self._setup(monkeypatch, [])
+        input_pipe.write_from(io.BytesIO())
+        assert written == []
+        connection.send.assert_not_called()
+
+    def test_write_from_reader_without_read1(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Reader:
+            def __init__(self) -> None:
+                self.chunks = [b"chunk1", b"chunk2"]
+                self.sizes: list[int] = []
+
+            def read(self, size: int, /) -> bytes:
+                self.sizes.append(size)
+                return self.chunks.pop(0) if self.chunks else b""
+
+        reader = Reader()
+        input_pipe, _, written = self._setup(monkeypatch, [100] * 10, max_write_size=1024)
+        input_pipe.write_from(reader)
+        assert written == [b"chunk1", b"chunk2"]
+        # Reads until EOF is returned.
+        assert reader.sizes == [1024, 1024, 1024]
+
+    def test_write_from_prefers_read1(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reader = mock.MagicMock()
+        reader.read1.side_effect = [b"partial", b""]
+        input_pipe, _, written = self._setup(monkeypatch, [100] * 10)
+        input_pipe.write_from(reader)
+        assert written == [b"partial"]
+        reader.read.assert_not_called()
+
 
 def test_capture_repr() -> None:
     assert repr(CAPTURE) == "CAPTURE"

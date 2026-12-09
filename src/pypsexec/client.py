@@ -53,6 +53,7 @@ from pypsexec._paexec import (
     paexec_out_stream,
 )
 from pypsexec._pipe import (
+    BinaryReader,
     BinaryWriter,
     Capture,
     InputPipe,
@@ -83,6 +84,9 @@ _OutputTarget: t.TypeAlias = Capture | BinaryWriter | type[OutputPipe] | None
 
 _NoCapture: t.TypeAlias = BinaryWriter | None
 """The stdout/stderr values that make Client.run_executable return None for that output."""
+
+_InputSource: t.TypeAlias = bytes | BinaryReader | c.Callable[[], c.Iterable[bytes]] | None
+"""The stdin values accepted by Client.run_executable."""
 
 _NoOutputTarget: t.TypeAlias = Capture | type[OutputPipe] | None
 """The stdout/stderr values accepted by Client.run_executable for an asynchronous or interactive process."""
@@ -332,7 +336,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
         stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[bytes, bytes, int]: ...
     @t.overload
@@ -358,7 +362,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
         stderr: _NoCapture,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[bytes, None, int]: ...
     @t.overload
@@ -384,7 +388,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: _NoCapture,
         stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[None, bytes, int]: ...
     @t.overload
@@ -410,7 +414,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: _NoCapture,
         stderr: _NoCapture,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[None, None, int]: ...
     # No output is written and stdin cannot be sent for an asynchronous or interactive process.
@@ -491,7 +495,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: _OutputTarget = Capture.CAPTURE,
         stderr: _OutputTarget = Capture.CAPTURE,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[bytes | None, bytes | None, int]: ...
     @t.overload
@@ -540,7 +544,7 @@ class Client:
         timeout_seconds: int = 0,
         stdout: _OutputTarget = Capture.CAPTURE,
         stderr: _OutputTarget = Capture.CAPTURE,
-        stdin: bytes | c.Callable[[], c.Iterable[bytes]] | None = None,
+        stdin: _InputSource = None,
         wow64: bool = False,
     ) -> tuple[bytes | None, bytes | None, int]:
         """
@@ -602,8 +606,13 @@ class Client:
             Passing a pipe.OutputPipe subclass is deprecated.
         :param stderr: Controls how the stderr output is handled, see stdout.
             The same object can be used for both stdout and stderr.
-        :param stdin: Either a byte string of generator that yields multiple
-            byte strings to send over the stdin pipe.
+        :param stdin: The input to send over the stdin pipe. Either a byte
+            string, an object with a read(size) method, like io.BytesIO or a
+            file opened in binary mode, that is read until it returns b"", or
+            a function that returns an iterable of byte strings, like a
+            generator function. The stdin pipe is closed once all the input
+            has been sent so the process sees EOF. A reader object is not
+            closed.
         :param wow64: Set to True to run the executable as a 32-bit process.
         :return: Tuple(stdout, stderr, rc)
             stdout: (Bytes) The stdout output if stdout=CAPTURE, the
@@ -617,6 +626,7 @@ class Client:
             raise PypsexecException("Both run_elevated and run_limited are set, only 1 of these can be true")
         if stdin is not None and (asynchronous or interactive):
             raise PypsexecException("Cannot send stdin data on an interactive or asynchronous process")
+        _validate_input_source(stdin)
         _validate_output_target("stdout", stdout)
         _validate_output_target("stderr", stderr)
         if asynchronous or interactive:
@@ -737,10 +747,13 @@ class Client:
 
             # send any input if there was any
             try:
-                if stdin and isinstance(stdin, bytes):
+                if isinstance(stdin, bytes):
                     log.info("Sending stdin bytes over stdin pipe: %s" % self._stdin_pipe_name)
                     stdin_pipe.write(stdin)
-                elif stdin:
+                elif _is_reader(stdin):
+                    log.info("Sending stdin reader bytes over stdin pipe: %s" % self._stdin_pipe_name)
+                    stdin_pipe.write_from(stdin)
+                elif callable(stdin):
                     log.info("Sending stdin generator bytes over stdin pipe: %s" % self._stdin_pipe_name)
                     for stdin_data in stdin():
                         stdin_pipe.write(stdin_data)
@@ -825,6 +838,20 @@ class Client:
         # remove the responses from the SMB outstanding requests
         create_recv(create_req)
         close_recv(close_req)
+
+
+def _is_reader(value: object) -> t.TypeGuard[BinaryReader]:
+    return not isinstance(value, type) and callable(getattr(value, "read", None))
+
+
+def _validate_input_source(value: object) -> None:
+    if value is None or isinstance(value, bytes) or _is_reader(value) or callable(value):
+        return
+
+    raise TypeError(
+        "stdin must be None, bytes, an object with a read(size) method, or a function that returns an iterable of "
+        + f"bytes, got {value!r}"
+    )
 
 
 def _validate_output_target(name: str, value: object) -> None:
