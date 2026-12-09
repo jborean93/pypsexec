@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
@@ -6,25 +5,18 @@ import logging
 import struct
 import uuid
 
-from collections import (
-    OrderedDict,
-)
-
 from smbprotocol.connection import (
     NtStatus,
 )
-
 from smbprotocol.exceptions import (
     SMBResponseException,
 )
-
 from smbprotocol.ioctl import (
     CtlCode,
     IOCTLFlags,
     SMB2IOCTLRequest,
     SMB2IOCTLResponse,
 )
-
 from smbprotocol.open import (
     CreateDisposition,
     CreateOptions,
@@ -33,14 +25,12 @@ from smbprotocol.open import (
     Open,
     ShareAccess,
 )
-
 from smbprotocol.structure import (
-    IntField,
     EnumField,
     FlagField,
+    IntField,
     Structure,
 )
-
 from smbprotocol.tree import (
     TreeConnect,
 )
@@ -49,27 +39,27 @@ from pypsexec.exceptions import (
     PypsexecException,
     SCMRException,
 )
-
 from pypsexec.rpc import (
     BindAckPDU,
     BindPDU,
     ContextElement,
     DataRepresentationFormat,
     PDUException,
-    parse_pdu,
     PFlags,
     RequestPDU,
     ResponsePDU,
     SyntaxIdElement,
+    parse_pdu,
 )
 
 log = logging.getLogger(__name__)
 
 
-class ControlCode(object):
+class ControlCode:
     """
     https://msdn.microsoft.com/en-us/library/cc245921.aspx
     """
+
     SERVICE_CONTROL_CONTINUE = 0x00000003
     SERVICE_CONTROL_INTERROGATE = 0x00000004
     SERVICE_CONTROL_NETBINDADD = 0x00000007
@@ -81,10 +71,11 @@ class ControlCode(object):
     SERVICE_CONTROL_STOP = 0x00000001
 
 
-class DesiredAccess(object):
+class DesiredAccess:
     """
     https://msdn.microsoft.com/en-us/library/cc245853.aspx
     """
+
     DELETE = 0x00010000
     READ_CONTROL = 0x00020000
     WRITE_DAC = 0x00040000
@@ -108,12 +99,13 @@ class DesiredAccess(object):
     SC_MANAGER_MODIFY_BOOT_CONFIG = 0x00000020
 
 
-class ServiceType(object):
+class ServiceType:
     """
     https://msdn.microsoft.com/en-us/library/cc245925.aspx
     dwServiceType
     flags
     """
+
     SERVICE_KERNEL_DRIVER = 0x00000001
     SERVICE_FILE_SYSTEM_DRIVER = 0x00000002
     SERVICE_WIN32_OWN_PROCESS = 0x00000010
@@ -121,12 +113,13 @@ class ServiceType(object):
     SERVICE_INTERACTIVE_PROCESS = 0x00000100
 
 
-class StartType(object):
+class StartType:
     """
     https://msdn.microsoft.com/en-us/library/cc245925.aspx
     dwStartType
     enum
     """
+
     SERVICE_BOOT_START = 0x00000000
     SERVICE_SYSTEM_START = 0x00000001
     SERVICE_AUTO_START = 0x00000002
@@ -134,24 +127,26 @@ class StartType(object):
     SERVICE_DISABLED = 0x00000004
 
 
-class ErrorControl(object):
+class ErrorControl:
     """
     https://msdn.microsoft.com/en-us/library/cc245925.aspx
     dwErrorControl
     enum
     """
+
     SERVICE_ERROR_IGNORE = 0x00000000
     SERVICE_ERROR_NORMAL = 0x00000001
     SERVICE_ERROR_SEVERE = 0x00000002
     SERVICE_ERROR_CRITICAL = 0x00000003
 
 
-class CurrentState(object):
+class CurrentState:
     """
     https://msdn.microsoft.com/en-us/library/cc245911.aspx
     dwCurrentState
     enum
     """
+
     SERVICE_CONTINUE_PENDING = 0x00000005
     SERVICE_PAUSE_PENDING = 0x00000006
     SERVICE_PAUSED = 0x00000007
@@ -161,12 +156,13 @@ class CurrentState(object):
     SERVICE_STOPPED = 0x00000001
 
 
-class ControlsAccepted(object):
+class ControlsAccepted:
     """
     https://msdn.microsoft.com/en-us/library/cc245911.aspx
     dwControlsAccepted
     flags
     """
+
     SERVICE_ACCEPT_PARAMCHANGE = 0x00000008
     SERVICE_ACCEPT_PAUSE_CONTINUE = 0x00000002
     SERVICE_ACCEPT_SHUTDOWN = 0x00000004
@@ -179,18 +175,19 @@ class ControlsAccepted(object):
     SERVICE_ACCEPT_TRIGGEREVENT = 0x00000400
 
 
-class EnumServiceState(object):
+class EnumServiceState:
     """
     https://msdn.microsoft.com/en-us/library/cc245933.aspx
     dwServiceState
     Specifies the service records to enumerate
     """
+
     SERVICE_ACTIVE = 0x00000001
     SERVICE_INACTIVE = 0x00000002
     SERVICE_STATE_ALL = 0x00000003
 
 
-class ScmrReturnValues(object):
+class ScmrReturnValues:
     # The return values a RPC request can return
     ERROR_SUCCESS = 0
     ERROR_SUCCESS_NOTIFY_CHANGED = 0xFE75FFFF
@@ -234,31 +231,19 @@ class ServiceStatus(Structure):
     """
 
     def __init__(self):
-        self.fields = OrderedDict([
-            ('service_type', FlagField(
-                size=4,
-                flag_type=ServiceType,
-                flag_strict=False
-            )),
-            ('current_state', EnumField(
-                size=4,
-                enum_type=CurrentState
-            )),
-            ('controls_accepted', FlagField(
-                size=4,
-                flag_type=ControlsAccepted,
-                flag_strict=False
-            )),
-            ('win32_exit_code', IntField(size=4)),
-            ('service_specified_exit_code', IntField(size=4)),
-            ('check_point', IntField(size=4)),
-            ('wait_hint', IntField(size=4))
-        ])
-        super(ServiceStatus, self).__init__()
+        self.fields = {
+            "service_type": FlagField(size=4, flag_type=ServiceType, flag_strict=False),
+            "current_state": EnumField(size=4, enum_type=CurrentState),
+            "controls_accepted": FlagField(size=4, flag_type=ControlsAccepted, flag_strict=False),
+            "win32_exit_code": IntField(size=4),
+            "service_specified_exit_code": IntField(size=4),
+            "check_point": IntField(size=4),
+            "wait_hint": IntField(size=4),
+        }
+        super().__init__()
 
 
-class Service(object):
-
+class Service:
     def __init__(self, name, smb_session):
         """
         Higher-level interface over SCMR to manage Windows services. This is
@@ -278,21 +263,19 @@ class Service(object):
 
     def open(self):
         if self._scmr:
-            log.debug("Handle for SCMR on %s is already open"
-                      % self.smb_session.connection.server_name)
+            log.debug("Handle for SCMR on %s is already open" % self.smb_session.connection.server_name)
             return
 
         # connect to the SCMR Endpoint
-        log.info("Opening handle for SCMR on %s"
-                 % self.smb_session.connection.server_name)
+        log.info("Opening handle for SCMR on %s" % self.smb_session.connection.server_name)
         self._scmr = SCMRApi(self.smb_session)
         self._scmr.open()
         self._scmr_handle = self._scmr.open_sc_manager_w(
             self.smb_session.connection.server_name,
             None,
-            DesiredAccess.SC_MANAGER_CONNECT |
-            DesiredAccess.SC_MANAGER_CREATE_SERVICE |
-            DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE
+            DesiredAccess.SC_MANAGER_CONNECT
+            | DesiredAccess.SC_MANAGER_CREATE_SERVICE
+            | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
         )
 
     def close(self):
@@ -314,25 +297,21 @@ class Service(object):
     def start(self):
         self._open_service()
         if self._handle is None:
-            raise PypsexecException("Cannot start service %s as it does not "
-                                    "exist" % self.name)
+            raise PypsexecException("Cannot start service %s as it does not exist" % self.name)
 
         try:
             self._scmr.start_service_w(self._handle)
         except SCMRException as exc:
-            if exc.return_code != \
-                    ScmrReturnValues.ERROR_SERVICE_ALREADY_RUNNING:
+            if exc.return_code != ScmrReturnValues.ERROR_SERVICE_ALREADY_RUNNING:
                 raise exc
 
     def stop(self):
         self._open_service()
         if self._handle is None:
-            raise PypsexecException("Cannot stop service %s as it does not "
-                                    "exist" % self.name)
+            raise PypsexecException("Cannot stop service %s as it does not exist" % self.name)
 
         try:
-            self._scmr.control_service(self._handle,
-                                       ControlCode.SERVICE_CONTROL_STOP)
+            self._scmr.control_service(self._handle, ControlCode.SERVICE_CONTROL_STOP)
         except SCMRException as exc:
             if exc.return_code != ScmrReturnValues.ERROR_SERVICE_NOT_ACTIVE:
                 raise exc
@@ -346,8 +325,10 @@ class Service(object):
             self._scmr_handle,
             self.name,
             self.name,
-            DesiredAccess.SERVICE_QUERY_STATUS | DesiredAccess.SERVICE_START |
-            DesiredAccess.SERVICE_STOP | DesiredAccess.DELETE,
+            DesiredAccess.SERVICE_QUERY_STATUS
+            | DesiredAccess.SERVICE_START
+            | DesiredAccess.SERVICE_STOP
+            | DesiredAccess.DELETE,
             ServiceType.SERVICE_WIN32_OWN_PROCESS,
             StartType.SERVICE_DEMAND_START,
             ErrorControl.SERVICE_ERROR_NORMAL,
@@ -356,7 +337,7 @@ class Service(object):
             0,
             None,
             None,
-            None
+            None,
         )[1]
 
     def delete(self):
@@ -372,30 +353,26 @@ class Service(object):
             return self._handle
 
         # connect to the desired service in question
-        desired_access = DesiredAccess.SERVICE_QUERY_STATUS | \
-            DesiredAccess.SERVICE_START | \
-            DesiredAccess.SERVICE_STOP | \
-            DesiredAccess.DELETE
+        desired_access = (
+            DesiredAccess.SERVICE_QUERY_STATUS
+            | DesiredAccess.SERVICE_START
+            | DesiredAccess.SERVICE_STOP
+            | DesiredAccess.DELETE
+        )
         try:
             log.info("Opening handle for Service %s" % self.name)
-            self._handle = self._scmr.open_service_w(self._scmr_handle,
-                                                     self.name,
-                                                     desired_access)
+            self._handle = self._scmr.open_service_w(self._scmr_handle, self.name, desired_access)
         except SCMRException as exc:
-            if exc.return_code != \
-                    ScmrReturnValues.ERROR_SERVICE_DOES_NOT_EXIST:
+            if exc.return_code != ScmrReturnValues.ERROR_SERVICE_DOES_NOT_EXIST:
                 raise exc
             else:
-                log.debug("Could not open handle for service %s as it did "
-                          "not exist" % self.name)
+                log.debug("Could not open handle for service %s as it did not exist" % self.name)
 
 
-class SCMRApi(object):
-
+class SCMRApi:
     def __init__(self, smb_session):
         # connect to the IPC tree and open a handle at svcctl
-        self.tree = TreeConnect(smb_session, r"\\%s\IPC$"
-                                % smb_session.connection.server_name)
+        self.tree = TreeConnect(smb_session, r"\\%s\IPC$" % smb_session.connection.server_name)
         self.handle = Open(self.tree, "svcctl")
         self.call_id = 0
 
@@ -404,45 +381,40 @@ class SCMRApi(object):
         self.tree.connect()
 
         log.debug("Opening handle to svcctl pipe")
-        self.handle.create(ImpersonationLevel.Impersonation,
-                           FilePipePrinterAccessMask.GENERIC_READ |
-                           FilePipePrinterAccessMask.GENERIC_WRITE,
-                           0,
-                           ShareAccess.FILE_SHARE_READ |
-                           ShareAccess.FILE_SHARE_WRITE |
-                           ShareAccess.FILE_SHARE_DELETE,
-                           CreateDisposition.FILE_OPEN,
-                           CreateOptions.FILE_NON_DIRECTORY_FILE)
+        self.handle.create(
+            ImpersonationLevel.Impersonation,
+            FilePipePrinterAccessMask.GENERIC_READ | FilePipePrinterAccessMask.GENERIC_WRITE,
+            0,
+            ShareAccess.FILE_SHARE_READ | ShareAccess.FILE_SHARE_WRITE | ShareAccess.FILE_SHARE_DELETE,
+            CreateDisposition.FILE_OPEN,
+            CreateOptions.FILE_NON_DIRECTORY_FILE,
+        )
 
         # we need to bind svcctl to SCManagerW over DCE/RPC
         bind = BindPDU()
-        bind['pfx_flags'].set_flag(PFlags.PFC_FIRST_FRAG)
-        bind['pfx_flags'].set_flag(PFlags.PFC_LAST_FRAG)
-        bind['packed_drep'] = DataRepresentationFormat()
-        bind['call_id'] = self.call_id
+        bind["pfx_flags"].set_flag(PFlags.PFC_FIRST_FRAG)
+        bind["pfx_flags"].set_flag(PFlags.PFC_LAST_FRAG)
+        bind["packed_drep"] = DataRepresentationFormat()
+        bind["call_id"] = self.call_id
         self.call_id += 1
 
         context_ndr = ContextElement()
-        context_ndr['context_id'] = 0
-        context_ndr['abstract_syntax'] = SyntaxIdElement()
-        context_ndr['abstract_syntax']['uuid'] = \
-            uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
-        context_ndr['abstract_syntax']['version'] = 2
+        context_ndr["context_id"] = 0
+        context_ndr["abstract_syntax"] = SyntaxIdElement()
+        context_ndr["abstract_syntax"]["uuid"] = uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
+        context_ndr["abstract_syntax"]["version"] = 2
 
         # https://msdn.microsoft.com/en-us/library/cc243843.aspx
         ndr_syntax = SyntaxIdElement()
-        ndr_syntax['uuid'] = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860")
-        ndr_syntax['version'] = 2
-        context_ndr['transfer_syntaxes'] = [
-            ndr_syntax
-        ]
+        ndr_syntax["uuid"] = uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860")
+        ndr_syntax["version"] = 2
+        context_ndr["transfer_syntaxes"] = [ndr_syntax]
 
         context_bind = ContextElement()
-        context_bind['context_id'] = 1
-        context_bind['abstract_syntax'] = SyntaxIdElement()
-        context_bind['abstract_syntax']['uuid'] = \
-            uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
-        context_bind['abstract_syntax']['version'] = 2
+        context_bind["context_id"] = 1
+        context_bind["abstract_syntax"] = SyntaxIdElement()
+        context_bind["abstract_syntax"]["uuid"] = uuid.UUID("367ABB81-9844-35F1-AD32-98F038001003")
+        context_bind["abstract_syntax"]["version"] = 2
 
         # https://msdn.microsoft.com/en-us/library/cc243715.aspx
         # uuid prefix = 6CB71C2C-9812-4540
@@ -453,17 +425,11 @@ class SCMRApi(object):
         # KeepConnectionOnOrphanSupported = 0x02
         # version number is 1
         bind_syntax = SyntaxIdElement()
-        bind_syntax['uuid'] = b'\x2c\x1c\xb7\x6c\x12\x98\x40\x45' \
-                              b'\x03\x00\x00\x00\x00\x00\x00\x00'
-        bind_syntax['version'] = 1
-        context_bind['transfer_syntaxes'] = [
-            bind_syntax
-        ]
+        bind_syntax["uuid"] = b"\x2c\x1c\xb7\x6c\x12\x98\x40\x45\x03\x00\x00\x00\x00\x00\x00\x00"
+        bind_syntax["version"] = 1
+        context_bind["transfer_syntaxes"] = [bind_syntax]
 
-        bind['context_elems'] = [
-            context_ndr,
-            context_bind
-        ]
+        bind["context_elems"] = [context_ndr, context_bind]
         bind_data = bind.pack()
 
         log.info("Sending bind request to svcctl")
@@ -475,8 +441,7 @@ class SCMRApi(object):
         bind_result = parse_pdu(bind_data)
         log.debug(str(bind_result))
         if not isinstance(bind_result, BindAckPDU):
-            raise PDUException("Expecting BindAckPDU for initial bind result "
-                               "but got: %s" % str(bind_result))
+            raise PDUException("Expecting BindAckPDU for initial bind result but got: %s" % str(bind_result))
 
     def close(self):
         log.info("Closing bind to svcctl")
@@ -532,8 +497,7 @@ class SCMRApi(object):
 
         return service_status
 
-    def enum_services_status_w(self, server_handle, service_type,
-                               service_state):
+    def enum_services_status_w(self, server_handle, service_type, service_state):
         """
         Enumerates the services based on the criteria selected
 
@@ -573,8 +537,8 @@ class SCMRApi(object):
                 raise exc
 
             ioctl_resp = SMB2IOCTLResponse()
-            ioctl_resp.unpack(exc.header['data'].get_value())
-            pdu_resp = self._parse_pdu(ioctl_resp['buffer'].get_value(), opnum)
+            ioctl_resp.unpack(exc.header["data"].get_value())
+            pdu_resp = self._parse_pdu(ioctl_resp["buffer"].get_value(), opnum)
             read_data = self.handle.read(0, 3256)  # 4280 - 1024
             data = pdu_resp + read_data
 
@@ -590,24 +554,24 @@ class SCMRApi(object):
             # When ending with ASCII chars the 2nd byte is 00.
             null_idx = buffer.index(b"\x00\x00")
             null_idx += null_idx % 2
-            return buffer[:null_idx].decode('utf-16-le')
+            return buffer[:null_idx].decode("utf-16-le")
 
         # now we have all the data, let's unpack it
         services = []
         services_returned = struct.unpack("<i", data[-12:-8])[0]
         offset = 4
         for i in range(0, services_returned):
-            name_offset = struct.unpack("<i", data[offset:4 + offset])[0]
-            disp_offset = struct.unpack("<i", data[4 + offset:8 + offset])[0]
+            name_offset = struct.unpack("<i", data[offset : 4 + offset])[0]
+            disp_offset = struct.unpack("<i", data[4 + offset : 8 + offset])[0]
             service_status = ServiceStatus()
-            service_name = extract_unicode(data[name_offset + 4:])
-            display_name = extract_unicode(data[disp_offset + 4:])
-            service_status.unpack(data[offset + 8:])
+            service_name = extract_unicode(data[name_offset + 4 :])
+            display_name = extract_unicode(data[disp_offset + 4 :])
+            service_status.unpack(data[offset + 8 :])
 
             service_info = {
                 "display_name": display_name,
                 "service_name": service_name,
-                "service_status": service_status
+                "service_status": service_status,
             }
             services.append(service_info)
             offset += 8 + len(service_status)
@@ -654,8 +618,22 @@ class SCMRApi(object):
         return_code = struct.unpack("<i", res)[0]
         self._parse_error(return_code, "RStartServiceW")
 
-    def create_service_w(self, server_handle, service_name, display_name, desired_access, service_type, start_type,
-                         error_control, path, load_order_group, tag_id, dependencies, username, password):
+    def create_service_w(
+        self,
+        server_handle,
+        service_name,
+        display_name,
+        desired_access,
+        service_type,
+        start_type,
+        error_control,
+        path,
+        load_order_group,
+        tag_id,
+        dependencies,
+        username,
+        password,
+    ):
         # https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-scmr/6a8ca926-9477-4dd4-b766-692fab07227e
         opnum = 12
 
@@ -692,44 +670,41 @@ class SCMRApi(object):
 
     def _invoke(self, function_name, opnum, data):
         req = RequestPDU()
-        req['pfx_flags'].set_flag(PFlags.PFC_FIRST_FRAG)
-        req['pfx_flags'].set_flag(PFlags.PFC_LAST_FRAG)
-        req['packed_drep'] = DataRepresentationFormat()
-        req['call_id'] = self.call_id
+        req["pfx_flags"].set_flag(PFlags.PFC_FIRST_FRAG)
+        req["pfx_flags"].set_flag(PFlags.PFC_LAST_FRAG)
+        req["packed_drep"] = DataRepresentationFormat()
+        req["call_id"] = self.call_id
         self.call_id += 1
 
-        req['opnum'] = opnum
-        req['stub_data'] = data
+        req["opnum"] = opnum
+        req["stub_data"] = data
 
         ioctl_request = SMB2IOCTLRequest()
-        ioctl_request['ctl_code'] = CtlCode.FSCTL_PIPE_TRANSCEIVE
-        ioctl_request['file_id'] = self.handle.file_id
-        ioctl_request['max_output_response'] = 1024
-        ioctl_request['flags'] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
-        ioctl_request['buffer'] = req
+        ioctl_request["ctl_code"] = CtlCode.FSCTL_PIPE_TRANSCEIVE
+        ioctl_request["file_id"] = self.handle.file_id
+        ioctl_request["max_output_response"] = 1024
+        ioctl_request["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
+        ioctl_request["buffer"] = req
 
         session_id = self.tree.session.session_id
         tree_id = self.tree.tree_connect_id
         log.info("Sending svcctl RPC request for %s" % function_name)
         log.debug(str(req))
-        request = self.tree.session.connection.send(ioctl_request,
-                                                    sid=session_id,
-                                                    tid=tree_id)
+        request = self.tree.session.connection.send(ioctl_request, sid=session_id, tid=tree_id)
         log.info("Receiving svcctl RPC response for %s" % function_name)
         resp = self.tree.session.connection.receive(request)
         ioctl_resp = SMB2IOCTLResponse()
-        ioctl_resp.unpack(resp['data'].get_value())
+        ioctl_resp.unpack(resp["data"].get_value())
         log.debug(str(ioctl_resp))
 
-        pdu_resp = self._parse_pdu(ioctl_resp['buffer'].get_value(), opnum)
+        pdu_resp = self._parse_pdu(ioctl_resp["buffer"].get_value(), opnum)
         return pdu_resp
 
     def _parse_pdu(self, data, opnum):
         pdu_resp = parse_pdu(data)
         if not isinstance(pdu_resp, ResponsePDU):
-            raise PDUException("Expecting ResponsePDU for opnum %d response "
-                               "but got: %s" % (opnum, str(pdu_resp)))
-        return pdu_resp['stub_data'].get_value()
+            raise PDUException("Expecting ResponsePDU for opnum %d response but got: %s" % (opnum, str(pdu_resp)))
+        return pdu_resp["stub_data"].get_value()
 
     def _parse_error(self, return_code, function_name):
         error_string = "ERROR_UNKNOWN"

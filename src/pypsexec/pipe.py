@@ -1,34 +1,25 @@
-# -*- coding: utf-8 -*-
 # Copyright: (c) 2019, Jordan Borean (@jborean93) <jborean93@gmail.com>
 # MIT License (see LICENSE or https://opensource.org/licenses/MIT)
 
 import logging
 import threading
 import warnings
-
 from abc import (
     ABCMeta,
     abstractmethod,
 )
 
-from collections import (
-    OrderedDict,
-)
-
 from smbprotocol.connection import (
     NtStatus,
 )
-
 from smbprotocol.exceptions import (
     SMBResponseException,
 )
-
 from smbprotocol.ioctl import (
     CtlCode,
     IOCTLFlags,
     SMB2IOCTLRequest,
 )
-
 from smbprotocol.open import (
     CreateDisposition,
     CreateOptions,
@@ -37,14 +28,12 @@ from smbprotocol.open import (
     ImpersonationLevel,
     Open,
 )
-
 from smbprotocol.structure import (
     BoolField,
     BytesField,
     IntField,
     Structure,
 )
-
 
 log = logging.getLogger(__name__)
 
@@ -71,33 +60,29 @@ def open_pipe(tree, name, access_mask, fsctl_wait=False):
 
     if fsctl_wait:
         wait_pipe = SMB2IOCTLRequest()
-        wait_pipe['ctl_code'] = CtlCode.FSCTL_PIPE_WAIT
-        wait_pipe['file_id'] = b"\xff" * 16
-        wait_pipe['flags'] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
+        wait_pipe["ctl_code"] = CtlCode.FSCTL_PIPE_WAIT
+        wait_pipe["file_id"] = b"\xff" * 16
+        wait_pipe["flags"] = IOCTLFlags.SMB2_0_IOCTL_IS_FSCTL
 
         fsctl_data = FSCTLPipeWait()
-        fsctl_data['name'] = name.encode('utf-16-le')
-        wait_pipe['buffer'] = fsctl_data
+        fsctl_data["name"] = name.encode("utf-16-le")
+        wait_pipe["buffer"] = fsctl_data
 
         log.info("Sending FSCTL_PIPE_WAIT for pipe %s" % name)
         log.debug(str(fsctl_data))
-        request = tree.session.connection.send(
-            wait_pipe,
-            sid=tree.session.session_id,
-            tid=tree.tree_connect_id
-        )
+        request = tree.session.connection.send(wait_pipe, sid=tree.session.session_id, tid=tree.tree_connect_id)
 
-        log.info("Receiving FSCTL_PIPE_WAIT response for pipe: %s"
-                 % name)
+        log.info("Receiving FSCTL_PIPE_WAIT response for pipe: %s" % name)
         tree.session.connection.receive(request)
 
-    pipe.create(ImpersonationLevel.Impersonation,
-                access_mask,
-                FileAttributes.FILE_ATTRIBUTE_NORMAL,
-                0,
-                CreateDisposition.FILE_OPEN,
-                CreateOptions.FILE_NON_DIRECTORY_FILE |
-                CreateOptions.FILE_SYNCHRONOUS_IO_NONALERT)
+    pipe.create(
+        ImpersonationLevel.Impersonation,
+        access_mask,
+        FileAttributes.FILE_ATTRIBUTE_NORMAL,
+        0,
+        CreateDisposition.FILE_OPEN,
+        CreateOptions.FILE_NON_DIRECTORY_FILE | CreateOptions.FILE_SYNCHRONOUS_IO_NONALERT,
+    )
 
     return pipe
 
@@ -112,26 +97,17 @@ class FSCTLPipeWait(Structure):
     """
 
     def __init__(self):
-        self.fields = OrderedDict([
-            ('timeout', IntField(size=8)),
-            ('name_length', IntField(
-                size=4,
-                default=lambda s: len(s['name'])
-            )),
-            ('timeout_specified', BoolField(
-                size=1,
-                default=lambda s: s['timeout'].get_value() > 0
-            )),
-            ('padding', IntField(size=1)),
-            ('name', BytesField(
-                size=lambda s: s['name_length'].get_value()
-            ))
-        ])
-        super(FSCTLPipeWait, self).__init__()
+        self.fields = {
+            "timeout": IntField(size=8),
+            "name_length": IntField(size=4, default=lambda s: len(s["name"])),
+            "timeout_specified": BoolField(size=1, default=lambda s: s["timeout"].get_value() > 0),
+            "padding": IntField(size=1),
+            "name": BytesField(size=lambda s: s["name_length"].get_value()),
+        }
+        super().__init__()
 
 
-class InputPipe(object):
-
+class InputPipe:
     def __init__(self, tree, name):
         """
         Thin wrapper around an input Named Pipe. This isn't run in a thread
@@ -145,15 +121,18 @@ class InputPipe(object):
         self.connection = tree.session.connection
         self.sid = tree.session.session_id
         self.tid = tree.tree_connect_id
-        self.pipe = open_pipe(tree, name,
-                              FilePipePrinterAccessMask.FILE_WRITE_DATA |
-                              FilePipePrinterAccessMask.FILE_APPEND_DATA |
-                              FilePipePrinterAccessMask.FILE_WRITE_EA |
-                              FilePipePrinterAccessMask.FILE_WRITE_ATTRIBUTES |
-                              FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES |
-                              FilePipePrinterAccessMask.READ_CONTROL |
-                              FilePipePrinterAccessMask.SYNCHRONIZE,
-                              fsctl_wait=True)
+        self.pipe = open_pipe(
+            tree,
+            name,
+            FilePipePrinterAccessMask.FILE_WRITE_DATA
+            | FilePipePrinterAccessMask.FILE_APPEND_DATA
+            | FilePipePrinterAccessMask.FILE_WRITE_EA
+            | FilePipePrinterAccessMask.FILE_WRITE_ATTRIBUTES
+            | FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES
+            | FilePipePrinterAccessMask.READ_CONTROL
+            | FilePipePrinterAccessMask.SYNCHRONIZE,
+            fsctl_wait=True,
+        )
 
     def write(self, data):
         log.info("Sending bytes to Input Named Pipe: %s" % self.name)
@@ -165,7 +144,6 @@ class InputPipe(object):
 
 
 class OutputPipe(threading.Thread, metaclass=ABCMeta):
-
     def __init__(self, tree, name):
         """
         Base class for an Output/Read pipe that reads the output from a Named
@@ -177,19 +155,22 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
         :param tree: The SMB tree connected to IPC$
         :param name: The name of the output Named Pipe
         """
-        super(OutputPipe, self).__init__()
+        super().__init__()
         log.info("Initialising Output Named Pipe with the name: %s" % name)
         self.name = name
         self.connection = tree.session.connection
         self.sid = tree.session.session_id
         self.tid = tree.tree_connect_id
-        self.pipe = open_pipe(tree, name,
-                              FilePipePrinterAccessMask.FILE_READ_DATA |
-                              FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES |
-                              FilePipePrinterAccessMask.FILE_READ_EA |
-                              FilePipePrinterAccessMask.READ_CONTROL |
-                              FilePipePrinterAccessMask.SYNCHRONIZE,
-                              fsctl_wait=True)
+        self.pipe = open_pipe(
+            tree,
+            name,
+            FilePipePrinterAccessMask.FILE_READ_DATA
+            | FilePipePrinterAccessMask.FILE_READ_ATTRIBUTES
+            | FilePipePrinterAccessMask.FILE_READ_EA
+            | FilePipePrinterAccessMask.READ_CONTROL
+            | FilePipePrinterAccessMask.SYNCHRONIZE,
+            fsctl_wait=True,
+        )
         self.sent_first = False
 
     def run(self):
@@ -200,18 +181,13 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
                 # get the read request and sent it so we can let the parent
                 # thread know it can continue before we are blocked by the read
                 read_msg, read_resp_func = self.pipe.read(0, 1024, send=False)
-                log.debug("Sending SMB Read request for Output Named Pipe: %s"
-                          % self.name)
-                request = self.connection.send(read_msg,
-                                               sid=self.sid,
-                                               tid=self.tid)
+                log.debug("Sending SMB Read request for Output Named Pipe: %s" % self.name)
+                request = self.connection.send(read_msg, sid=self.sid, tid=self.tid)
                 self.sent_first = True
                 try:
-                    log.debug("Reading SMB Read response for Output Named "
-                              "Pipe: %s" % self.name)
+                    log.debug("Reading SMB Read response for Output Named Pipe: %s" % self.name)
                     pipe_out = read_resp_func(request)
-                    log.debug("Received SMB Read response for Output Named "
-                              "Pipe: %s" % self.name)
+                    log.debug("Received SMB Read response for Output Named Pipe: %s" % self.name)
                     self.handle_output(pipe_out)
                 except SMBResponseException as exc:
                     # if the error was the pipe was broken exit the loop
@@ -220,12 +196,13 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
                         NtStatus.STATUS_PIPE_BROKEN,
                         NtStatus.STATUS_PIPE_CLOSING,
                         NtStatus.STATUS_PIPE_EMPTY,
-                        NtStatus.STATUS_PIPE_DISCONNECTED
+                        NtStatus.STATUS_PIPE_DISCONNECTED,
                     ]
                     if exc.status in close_errors:
-                        log.debug("%s received for Output Named Pipe: %s, "
-                                  "ending thread"
-                                  % (str(exc.header['status']), self.name))
+                        log.debug(
+                            "%s received for Output Named Pipe: %s, "
+                            "ending thread" % (str(exc.header["status"]), self.name)
+                        )
                         break
                     else:
                         raise exc
@@ -259,16 +236,14 @@ class OutputPipe(threading.Thread, metaclass=ABCMeta):
         log.info("Closing Output Named Pipe: %s" % self.name)
         self.join(timeout=5)
         if self.is_alive():
-            warnings.warn("Timeout while waiting for pipe thread to close: %s"
-                          % self.name, TheadCloseTimeoutWarning)
+            warnings.warn("Timeout while waiting for pipe thread to close: %s" % self.name, TheadCloseTimeoutWarning)
 
 
 class OutputPipeBytes(OutputPipe):
-
     def __init__(self, tree, name):
-        """ An impl of OuputPipe that stores the output buffer as bytes"""
+        """An impl of OuputPipe that stores the output buffer as bytes"""
         self.pipe_buffer = b""
-        super(OutputPipeBytes, self).__init__(tree, name)
+        super().__init__(tree, name)
 
     def handle_output(self, output):
         self.pipe_buffer += output

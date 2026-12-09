@@ -63,6 +63,9 @@ lib::sanity::run() {
         echo "::group::Running Sanity Checks"
     fi
 
+    uv run --no-sync ruff check .
+    uv run --no-sync ruff format . --check
+
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
     fi
