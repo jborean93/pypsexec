@@ -20,7 +20,7 @@ _EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)
 def paexec_out_stream(buffer_size: int = 4096) -> c.Iterator[tuple[bytes, int]]:
     """
     Creates a generator to read the PAExec executable data as a bytes stream. Currently the version of the paexec.exe
-    is at 1.27.
+    is at 1.31.
 
     https://www.poweradmin.com/paexec/paexec.exe
 

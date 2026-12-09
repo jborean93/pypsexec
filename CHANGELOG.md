@@ -4,6 +4,7 @@
 
 * Dropped old Python versions, new minimum is 3.11
 * Added support for Python 3.15
+* Updated the `PAExec` executable to `1.31`
 
 ## 0.3.0 - 2021-10-22
 
