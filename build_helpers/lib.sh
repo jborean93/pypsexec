@@ -41,17 +41,17 @@ lib::setup::python_requirements() {
         echo "::group::Installing Python Requirements"
     fi
 
-    echo "Installing pypsexec"
-    # Getting the version is important so that pip prioritises our local dist
-    python -m pip install build
-    PACKAGE_VERSION="$( python -c "import build.util; print(build.util.project_wheel_metadata('.').get('Version'))" )"
-
-    python -m pip install pypsexec=="${PACKAGE_VERSION}" \
-        --find-links ./dist \
-        --verbose
-
+    # The test tools at the versions uv.lock pins, then the wheel built in
+    # dist on its own so the tests run against what is published.
+    # UV_PYTHON selects the interpreter, UV_PROJECT_ENVIRONMENT the venv path.
     echo "Installing dev dependencies"
-    python -m pip install -r requirements-dev.txt
+    uv sync --locked --no-install-project
+
+    echo "Installing pypsexec"
+    uv pip install \
+        --python "${UV_PROJECT_ENVIRONMENT:-.venv}" \
+        --no-deps \
+        dist/pypsexec-*.whl
 
     if [ x"${GITHUB_ACTIONS}" = "xtrue" ]; then
         echo "::endgroup::"
@@ -73,7 +73,7 @@ lib::tests::run() {
         echo "::group::Running Tests"
     fi
 
-    python -m pytest \
+    uv run --no-sync python -m pytest \
         --verbose \
         --junitxml junit/test-results.xml \
         --cov pypsexec \

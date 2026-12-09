@@ -78,7 +78,7 @@ decoded by someone who knows the protocol.
 
 ## Requirements
 
-* Python 3.9+
+* Python 3.11+
 * [smbprotocol](https://github.com/jborean93/smbprotocol)
 
 To install pypsexec, simply run
@@ -348,18 +348,14 @@ is sent out from the client but this level can get really verbose.
 
 ## Testing
 
-To this module, you need to install some pre-requisites first. This can be done
-by running;
+Dependencies are managed with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-pip install -r requirements-test.txt
+uv sync
+uv run pytest -v --cov pypsexec --cov-report term-missing
 ```
 
-From there to run the basic tests run;
-
-```bash
-python -m pytest -v --cov pypsexec --cov-report term-missing
-```
+Run `uv lock` after changing the dependencies in `pyproject.toml`.
 
 There are extra tests that only run when certain environment variables are set.
 To run these tests set the following variables;
@@ -370,6 +366,13 @@ To run these tests set the following variables;
 
 From there, you can just run `pytest` with these environment
 variables to run the integration tests.
+
+
+## Releasing
+
+1. Set the version in `pyproject.toml` and push a matching `v*` tag.
+2. CI builds and tests the release and attaches it to a draft GitHub release.
+3. Publishing the draft release uploads it to PyPI.
 
 
 ## Future
