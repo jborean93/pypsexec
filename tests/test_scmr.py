@@ -26,16 +26,11 @@ from smbprotocol.tree import (
     TreeConnect,
 )
 
-from pypsexec.exceptions import (
-    PDUException,
-    PypsexecException,
-    SCMRException,
-)
-from pypsexec.rpc import (
+from pypsexec._rpc import (
     FaultPDU,
     ResponsePDU,
 )
-from pypsexec.scmr import (
+from pypsexec._scmr import (
     ControlsAccepted,
     CurrentState,
     DesiredAccess,
@@ -45,6 +40,11 @@ from pypsexec.scmr import (
     Service,
     ServiceStatus,
     ServiceType,
+)
+from pypsexec.exceptions import (
+    PDUException,
+    PypsexecException,
+    SCMRException,
 )
 
 SERVICE_STATUS = (

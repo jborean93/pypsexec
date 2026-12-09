@@ -37,10 +37,7 @@ from smbprotocol.tree import (
     TreeConnect,
 )
 
-from pypsexec.exceptions import (
-    PypsexecException,
-)
-from pypsexec.paexec import (
+from pypsexec._paexec import (
     PAExecMsg,
     PAExecMsgId,
     PAExecReturnBuffer,
@@ -51,17 +48,22 @@ from pypsexec.paexec import (
     get_unique_id,
     paexec_out_stream,
 )
-from pypsexec.pipe import (
+from pypsexec._pipe import (
     InputPipe,
-    OutputPipe,
     _Capture,
     _OutputPipeReader,
     open_pipe,
 )
-from pypsexec.scmr import (
+from pypsexec._scmr import (
     EnumServiceState,
     Service,
     ServiceType,
+)
+from pypsexec.exceptions import (
+    PypsexecException,
+)
+from pypsexec.pipe import (
+    OutputPipe,
 )
 
 log = logging.getLogger(__name__)

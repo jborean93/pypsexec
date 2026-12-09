@@ -6,6 +6,9 @@
 * Added support for Python 3.15
 * Updated the `PAExec` executable to `1.31`
 * Exposed `Client` and `ProcessPriority` directly from the `pypsexec` package, e.g. `from pypsexec import Client`
+* The `pypsexec.rpc` and `pypsexec.scmr` modules are now private
+* `pypsexec.paexec` only contains `ProcessPriority`, importing it from there is deprecated, use `from pypsexec import ProcessPriority` instead
+* `pypsexec.pipe` only contains the deprecated `OutputPipe` and `OutputPipeBytes` classes
 * Added context manager support to `Client`, e.g. `with Client(...) as c:`
     * The connection is opened on entry and closed on exit
     * If `create_service()` was called and the service was not explicitly removed, `remove_service()` is called on exit

@@ -8,10 +8,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from pypsexec.exceptions import (
-    PAExecException,
-)
-from pypsexec.paexec import (
+from pypsexec._paexec import (
     PAExecFileInfo,
     PAExecMsg,
     PAExecMsgId,
@@ -23,6 +20,9 @@ from pypsexec.paexec import (
     _xor_data,
     get_unique_id,
     paexec_out_stream,
+)
+from pypsexec.exceptions import (
+    PAExecException,
 )
 
 SETTINGS_MSG = (
@@ -362,3 +362,27 @@ class TestPAExecReturnBuffer:
     def test_parse_message(self):
         actual = PAExecReturnBuffer.unpack(b"\x0a\x00\x00\x00")
         assert actual.return_code == 10
+
+
+def test_deprecated_paexec_module_process_priority():
+    import pypsexec
+    import pypsexec.paexec
+
+    with pytest.warns(DeprecationWarning, match="use pypsexec.ProcessPriority instead"):
+        actual = pypsexec.paexec.ProcessPriority
+
+    assert actual is pypsexec.ProcessPriority
+
+
+def test_deprecated_paexec_module_from_import():
+    with pytest.warns(DeprecationWarning, match="use pypsexec.ProcessPriority instead"):
+        from pypsexec.paexec import ProcessPriority as actual
+
+    assert actual is ProcessPriority
+
+
+def test_deprecated_paexec_module_unknown_attribute():
+    import pypsexec.paexec
+
+    with pytest.raises(AttributeError, match="has no attribute 'PAExecMsg'"):
+        pypsexec.paexec.PAExecMsg

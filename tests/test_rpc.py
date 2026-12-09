@@ -5,10 +5,7 @@ import uuid
 
 import pytest
 
-from pypsexec.exceptions import (
-    PDUException,
-)
-from pypsexec.rpc import (
+from pypsexec._rpc import (
     BindAckPDU,
     BindNakPDU,
     BindNakReason,
@@ -28,6 +25,9 @@ from pypsexec.rpc import (
     ResultReason,
     SyntaxIdElement,
     parse_pdu,
+)
+from pypsexec.exceptions import (
+    PDUException,
 )
 
 UUID_FF = uuid.UUID(bytes=b"\xff" * 16)

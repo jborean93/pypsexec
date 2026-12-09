@@ -19,11 +19,13 @@ from smbprotocol.header import (
 from pypsexec import (
     CAPTURE,
 )
-from pypsexec.pipe import (
+from pypsexec._pipe import (
     FSCTLPipeWait,
+    _OutputPipeReader,
+)
+from pypsexec.pipe import (
     OutputPipe,
     OutputPipeBytes,
-    _OutputPipeReader,
 )
 
 
@@ -78,7 +80,7 @@ def fake_pipe(monkeypatch):
 
     def setup(*responses):
         pipe = FakePipe(responses)
-        monkeypatch.setattr("pypsexec.pipe.open_pipe", lambda *args, **kwargs: pipe)
+        monkeypatch.setattr("pypsexec._pipe.open_pipe", lambda *args, **kwargs: pipe)
         holder["pipe"] = pipe
         return pipe
 
