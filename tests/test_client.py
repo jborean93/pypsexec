@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 from smbprotocol.connection import (
+    Connection,
     NtStatus,
 )
 from smbprotocol.exceptions import (
@@ -32,6 +33,9 @@ from smbprotocol.open import (
     ImpersonationLevel,
     Open,
     ShareAccess,
+)
+from smbprotocol.session import (
+    Session,
 )
 from smbprotocol.tree import (
     TreeConnect,
@@ -52,6 +56,7 @@ from pypsexec._pipe import (
 )
 from pypsexec._scmr import (
     EnumServiceState,
+    Service,
     ServiceType,
 )
 from pypsexec.client import (
@@ -224,15 +229,71 @@ class TestClient:
 
     def test_disconnect_closes_connection_on_service_close_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = Client("server", "username", "password")
-        monkeypatch.setattr(client.connection, "transport", mock.MagicMock())
+        monkeypatch.setattr(client._session.connection, "transport", mock.MagicMock())
         connection_disconnect = mock.MagicMock()
         monkeypatch.setattr(client._service, "close", mock.MagicMock(side_effect=ValueError("close failure")))
-        monkeypatch.setattr(client.connection, "disconnect", connection_disconnect)
+        monkeypatch.setattr(client._session.connection, "disconnect", connection_disconnect)
 
         with pytest.raises(ValueError, match="close failure"):
             client.disconnect()
 
         connection_disconnect.assert_called_once_with(close=False)
+
+    def test_reconnect_uses_new_smb_objects(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def connection_connect(self: Connection, **_kwargs: object) -> None:
+            self.transport = mock.MagicMock()
+
+        monkeypatch.setattr(Connection, "connect", connection_connect)
+        monkeypatch.setattr(Connection, "disconnect", mock.MagicMock())
+        monkeypatch.setattr(Session, "connect", mock.MagicMock())
+        monkeypatch.setattr(Service, "open", mock.MagicMock())
+        monkeypatch.setattr(Service, "close", mock.MagicMock())
+
+        client = Client("server", "username", "password", port=1234, encrypt=False)
+        initial = (client._session.connection, client._session, client._service)
+
+        # The first connect uses the objects created in __init__.
+        client.connect()
+        assert (client._session.connection, client._session, client._service) == initial
+
+        client.disconnect()
+        client.connect()
+
+        assert client._session.connection is not initial[0]
+        assert client._session is not initial[1]
+        assert client._service is not initial[2]
+        assert client._session.connection.server_name == "server"
+        assert client._session.connection.port == 1234
+        assert client._session.username == "username"
+        assert client._session.password == "password"
+        assert client._session.require_encryption is False
+        assert client._service.smb_session is client._session
+        assert client._service.name == client.service_name
+
+    def test_connection_deprecated(self) -> None:
+        client = Client("server", "username", "password")
+
+        with pytest.warns(DeprecationWarning, match="Client.connection is deprecated") as record:
+            actual = client.connection
+
+        assert actual is client._session.connection
+        assert record[0].filename == __file__
+
+    def test_session_deprecated(self) -> None:
+        client = Client("server", "username", "password")
+
+        with pytest.warns(DeprecationWarning, match="Client.session is deprecated") as record:
+            actual = client.session
+
+        assert actual is client._session
+        assert record[0].filename == __file__
+
+    @pytest.mark.parametrize("name", ["connection", "session"])
+    def test_connection_and_session_read_only(self, name: str) -> None:
+        client = Client("server", "username", "password")
+
+        with pytest.raises(AttributeError):
+            setattr(client, name, None)
 
     def test_client_exported(self) -> None:
         import pypsexec
@@ -831,6 +892,26 @@ class TestClientFunctional:
         assert new_client.service_name not in services
         assert new_client._exe_file not in files
 
+    def test_reconnect(self, client: Client) -> None:
+        new_client = self._get_new_generic_client(client)
+        new_client.connect()
+        try:
+            new_client.create_service()
+            new_client.remove_service()
+        finally:
+            new_client.disconnect()
+
+        new_client.connect()
+        try:
+            new_client.create_service()
+            try:
+                actual = new_client.run_executable("whoami.exe")
+                assert actual[2] == 0
+            finally:
+                new_client.remove_service()
+        finally:
+            new_client.disconnect()
+
     def test_cleanup_with_older_processes(self, client: Client) -> None:
         # create a new service with a different service id
         new_client = self._get_new_generic_client(client)
@@ -888,7 +969,7 @@ class TestClientFunctional:
             if service["service_name"].lower().startswith("paexec"):
                 paexec_services.append(service["service_name"])
 
-        smb_tree = TreeConnect(client.session, r"\\%s\ADMIN$" % client.connection.server_name)
+        smb_tree = TreeConnect(client._session, r"\\%s\ADMIN$" % client.server)
         smb_tree.connect()
 
         share = Open(smb_tree, "")

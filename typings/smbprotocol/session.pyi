@@ -7,6 +7,9 @@ from smbprotocol.connection import Connection
 
 class Session:
     connection: Connection
+    username: str | None
+    password: str | None
+    require_encryption: bool
     # None once disconnected.
     session_id: int | None
 
