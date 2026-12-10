@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import collections.abc as c
+import contextlib
 import io
 import logging
 import os
@@ -364,6 +365,7 @@ class Client:
         stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[bytes, bytes, int]: ...
     @t.overload
     def run_executable(
@@ -390,6 +392,7 @@ class Client:
         stderr: _NoCapture,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[bytes, None, int]: ...
     @t.overload
     def run_executable(
@@ -416,6 +419,7 @@ class Client:
         stderr: t.Literal[Capture.CAPTURE] = Capture.CAPTURE,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[None, bytes, int]: ...
     @t.overload
     def run_executable(
@@ -442,6 +446,7 @@ class Client:
         stderr: _NoCapture,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[None, None, int]: ...
     # No output is written and stdin cannot be sent for an asynchronous or interactive process.
     @t.overload
@@ -469,6 +474,7 @@ class Client:
         stderr: _NoOutputTarget = Capture.CAPTURE,
         stdin: None = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[None, None, int]: ...
     @t.overload
     def run_executable(
@@ -495,6 +501,7 @@ class Client:
         stderr: _NoOutputTarget = Capture.CAPTURE,
         stdin: None = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[None, None, int]: ...
     # The fallbacks for calls the overloads above cannot narrow, like positional arguments past processors, the
     # deprecated OutputPipe classes, or a bool variable for asynchronous/interactive. A bool may be True so that one
@@ -523,6 +530,7 @@ class Client:
         stderr: _OutputTarget = Capture.CAPTURE,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[bytes | None, bytes | None, int]: ...
     @t.overload
     def run_executable(
@@ -548,6 +556,7 @@ class Client:
         stderr: _NoOutputTarget = Capture.CAPTURE,
         stdin: None = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[bytes | None, bytes | None, int]: ...
     def run_executable(
         self,
@@ -572,6 +581,7 @@ class Client:
         stderr: _OutputTarget = Capture.CAPTURE,
         stdin: _InputSource = None,
         wow64: bool = False,
+        output_close_timeout: float = 5,
     ) -> tuple[bytes | None, bytes | None, int]:
         """
         Runs a command over the PAExec/PSExec interface based on the options
@@ -640,6 +650,13 @@ class Client:
             has been sent so the process sees EOF. A reader object is not
             closed.
         :param wow64: Set to True to run the executable as a 32-bit process.
+        :param output_close_timeout: The seconds to wait, once the process has
+            finished, for the stdout and stderr pipes to be closed so all the
+            output is read. A process the executable starts that inherits
+            them, like a background process, keeps them open until it exits.
+            Once the timeout is reached a TheadCloseTimeoutWarning is emitted
+            and any further output is discarded. Set to -1 to wait until the
+            pipes are closed, 0 stops reading once the process has finished.
         :return: Tuple(stdout, stderr, rc)
             stdout: (Bytes) The stdout output if stdout=CAPTURE, the
                 get_output() value of a deprecated pipe.OutputPipe class,
@@ -652,6 +669,8 @@ class Client:
             raise PypsexecException("Both run_elevated and run_limited are set, only 1 of these can be true")
         if stdin is not None and (asynchronous or interactive):
             raise PypsexecException("Cannot send stdin data on an interactive or asynchronous process")
+        if output_close_timeout < 0 and output_close_timeout != -1:
+            raise ValueError(f"output_close_timeout must be -1 or 0 or greater, got {output_close_timeout}")
         _validate_input_source(stdin)
         _validate_output_target("stdout", stdout)
         _validate_output_target("stderr", stderr)
@@ -666,10 +685,6 @@ class Client:
 
         log.debug("Making sure PAExec service is running")
         self._service.start()
-
-        smb_tree = TreeConnect(self._session, r"\\%s\IPC$" % self.server)
-        log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
-        smb_tree.connect()
 
         settings = PAExecSettingsBuffer(
             processors=tuple(processors) if processors else (),
@@ -693,7 +708,83 @@ class Client:
         )
         input_data = PAExecSettingsMsg(unique_id=self._unique_id, buffer=settings)
 
-        # write the settings to the main PAExec pipe
+        smb_tree = TreeConnect(self._session, r"\\%s\IPC$" % self.server)
+        log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
+        smb_tree.connect()
+
+        # Everything opened below is closed if a later step fails, including the user's stdin, stdout, and stderr
+        # objects raising, so a failed call doesn't leave pipes open or threads writing to the output after it.
+        with _closing(smb_tree.disconnect, f"SMB Tree {smb_tree.share_name}"):
+            main_pipe = self._open_main_pipe(smb_tree)
+            with _closing(main_pipe.close, "main PAExec pipe"):
+                log.info("Writing PAExecSettingsMsg to the main PAExec pipe")
+                log.info(str(input_data))
+                main_pipe.write(input_data.pack(), 0)
+
+                log.info("Reading PAExecMsg from the PAExec pipe")
+                settings_resp_raw = main_pipe.read(0, 1024)
+                settings_resp = PAExecMsg.unpack(settings_resp_raw)
+                log.debug(str(settings_resp))
+                settings_resp.check_resp()
+
+                # start the process now
+                start_buffer = PAExecStartBuffer(process_id=self.pid, comp_name=self._comp_name)
+                start_msg = PAExecMsg(
+                    msg_id=PAExecMsgId.MSGID_START_APP,
+                    unique_id=self._unique_id,
+                    buffer=start_buffer.pack(),
+                )
+
+                log.info("Writing PAExecMsg with PAExecStartBuffer to start the remote process")
+                log.debug(str(start_msg))
+                main_pipe.write(start_msg.pack(), 0)
+
+                readers: list[OutputPipeReader] = []
+                stdout_target: BinaryWriter | OutputPipe | None = None
+                stderr_target: BinaryWriter | OutputPipe | None = None
+                try:
+                    if not interactive and not asynchronous:
+                        stdout_target, stderr_target = self._start_std_pipes(smb_tree, stdout, stderr, stdin, readers)
+
+                    # read the final response from the process
+                    log.info("Reading result of PAExec process")
+                    exe_result_raw = main_pipe.read(0, 1024)
+                    log.info("Results read of PAExec process")
+                except BaseException:
+                    # The process may still be running, stop reading its output as the caller won't get it.
+                    for reader in readers:
+                        reader.close(cancel=True)
+                    raise
+
+                log.info("Closing PAExec stdout and stderr pipes")
+                # stdout and stderr share the timeout, it's how long to wait for the output after the process ends.
+                deadline = None if output_close_timeout == -1 else time.monotonic() + output_close_timeout
+                for reader in readers:
+                    reader.close(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+                pipe_exc = next((r.exception for r in readers if r.exception is not None), None)
+
+                log.info("Getting stdout and stderr from the pipe targets")
+                stdout_out = _get_output(stdout, stdout_target)
+                stderr_out = _get_output(stderr, stderr_target)
+
+        if pipe_exc is not None:
+            raise pipe_exc
+
+        log.info("Unpacking PAExecMsg data from process result")
+        exe_result = PAExecMsg.unpack(exe_result_raw)
+        log.debug(str(exe_result))
+        exe_result.check_resp()
+        log.debug("Unpacking PAExecReturnBuffer from main PAExecMsg")
+        rc = PAExecReturnBuffer.unpack(exe_result.buffer)
+        log.debug(str(rc))
+
+        return_code = rc.return_code
+        log.info("Process finished with exit code: %d" % return_code)
+        log.debug("RC: %d" % return_code)
+        return stdout_out, stderr_out, return_code
+
+    def _open_main_pipe(self, smb_tree: TreeConnect) -> Open:
+        """Opens the main PAExec pipe, retrying while the service is still starting up and hasn't created it."""
         pipe_access_mask = (
             FilePipePrinterAccessMask.GENERIC_READ
             | FilePipePrinterAccessMask.GENERIC_WRITE
@@ -705,8 +796,7 @@ class Client:
         while True:
             attempt += 1
             try:
-                main_pipe = open_pipe(smb_tree, self._exe_file, pipe_access_mask)
-                break
+                return open_pipe(smb_tree, self._exe_file, pipe_access_mask)
             except SMBResponseException as exc:
                 if exc.status != NtStatus.STATUS_OBJECT_NAME_NOT_FOUND:
                     raise exc
@@ -720,57 +810,50 @@ class Client:
                 )
                 time.sleep(5)
 
-        log.info("Writing PAExecSettingsMsg to the main PAExec pipe")
-        log.info(str(input_data))
-        main_pipe.write(input_data.pack(), 0)
+    def _start_std_pipes(
+        self,
+        smb_tree: TreeConnect,
+        stdout: _OutputTarget,
+        stderr: _OutputTarget,
+        stdin: _InputSource,
+        readers: list[OutputPipeReader],
+    ) -> tuple[BinaryWriter | OutputPipe | None, BinaryWriter | OutputPipe | None]:
+        """
+        Starts reading the stdout and stderr pipes then sends the stdin input.
 
-        log.info("Reading PAExecMsg from the PAExec pipe")
-        settings_resp_raw = main_pipe.read(0, 1024)
-        settings_resp = PAExecMsg.unpack(settings_resp_raw)
-        log.debug(str(settings_resp))
-        settings_resp.check_resp()
+        Each reader is added to readers once started so the caller can stop
+        them if this, or anything after it, fails.
 
-        # start the process now
-        start_buffer = PAExecStartBuffer(process_id=self.pid, comp_name=self._comp_name)
-        start_msg = PAExecMsg(
-            msg_id=PAExecMsgId.MSGID_START_APP,
-            unique_id=self._unique_id,
-            buffer=start_buffer.pack(),
-        )
+        :return: The stdout and stderr targets the readers write to.
+        """
+        log.info("Connecting to remote pipes to retrieve output")
+        stdout_target = _resolve_output_target(stdout, smb_tree, self._stdout_pipe_name)
+        stderr_target = _resolve_output_target(stderr, smb_tree, self._stderr_pipe_name)
+        stdout_lock = threading.Lock()
+        stderr_lock = stdout_lock if stdout_target is stderr_target else threading.Lock()
 
-        log.info("Writing PAExecMsg with PAExecStartBuffer to start the remote process")
-        log.debug(str(start_msg))
-        main_pipe.write(start_msg.pack(), 0)
+        stdout_sent = threading.Event()
+        stderr_sent = threading.Event()
 
-        std_pipes: tuple[OutputPipeReader, OutputPipeReader] | None = None
-        stdout_target: BinaryWriter | OutputPipe | None = None
-        stderr_target: BinaryWriter | OutputPipe | None = None
-        if not interactive and not asynchronous:
-            # create a pipe for stdout, stderr, and stdin and run in a separate
-            # thread
-            log.info("Connecting to remote pipes to retrieve output")
-            stdout_target = _resolve_output_target(stdout, smb_tree, self._stdout_pipe_name)
-            stderr_target = _resolve_output_target(stderr, smb_tree, self._stderr_pipe_name)
-            stdout_lock = threading.Lock()
-            stderr_lock = stdout_lock if stdout_target is stderr_target else threading.Lock()
+        stdout_pipe = OutputPipeReader(smb_tree, self._stdout_pipe_name, stdout_target, stdout_lock, stdout_sent)
+        stdout_pipe.start()
+        readers.append(stdout_pipe)
+        stderr_pipe = OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
+        stderr_pipe.start()
+        readers.append(stderr_pipe)
+        stdin_pipe = InputPipe(smb_tree, self._stdin_pipe_name)
 
-            stdout_sent = threading.Event()
-            stderr_sent = threading.Event()
+        # wait until the stdout and stderr pipes have sent their first
+        # response
+        log.debug("Waiting for stdout pipe to send first request")
+        stdout_sent.wait()
+        log.debug("Waiting for stderr pipe to send first request")
+        stderr_sent.wait()
 
-            stdout_pipe = OutputPipeReader(smb_tree, self._stdout_pipe_name, stdout_target, stdout_lock, stdout_sent)
-            stdout_pipe.start()
-            stderr_pipe = OutputPipeReader(smb_tree, self._stderr_pipe_name, stderr_target, stderr_lock, stderr_sent)
-            stderr_pipe.start()
-            std_pipes = (stdout_pipe, stderr_pipe)
-            stdin_pipe = InputPipe(smb_tree, self._stdin_pipe_name)
-
-            # wait until the stdout and stderr pipes have sent their first
-            # response
-            log.debug("Waiting for stdout pipe to send first request")
-            stdout_sent.wait()
-            log.debug("Waiting for stderr pipe to send first request")
-            stderr_sent.wait()
-
+        # PAExec gives the process the server end of this pipe as its stdin so closing our end is what signals EOF.
+        # Close it once all the input has been sent, otherwise a process that reads stdin, like PowerShell 2.0 or
+        # powershell.exe -Command $input, never sees EOF and never exits.
+        with _closing(stdin_pipe.close, f"stdin pipe {self._stdin_pipe_name}"):
             # send any input if there was any
             try:
                 if isinstance(stdin, bytes):
@@ -789,52 +872,8 @@ class Client:
                 if exc.status != NtStatus.STATUS_PIPE_BROKEN:
                     raise exc
                 log.warning("Failed to send data through stdin: %s" % str(exc))
-            finally:
-                # PAExec gives the process the server end of this pipe as its stdin so closing our end is what
-                # signals EOF. Close it once all the input has been sent, otherwise a process that reads stdin,
-                # like PowerShell 2.0 or powershell.exe -Command $input, never sees EOF and never exits.
-                stdin_pipe.close()
 
-        # read the final response from the process
-        log.info("Reading result of PAExec process")
-        exe_result_raw = main_pipe.read(0, 1024)
-        log.info("Results read of PAExec process")
-
-        if std_pipes is not None:
-            stdout_pipe, stderr_pipe = std_pipes
-            log.info("Closing PAExec stdout and stderr pipes")
-            stdout_pipe.close()
-            stderr_pipe.close()
-            pipe_exc = stdout_pipe.exception or stderr_pipe.exception
-
-            log.info("Gettings stdout and stderr from pipe buffer queue")
-            stdout_out = _get_output(stdout, stdout_target)
-            stderr_out = _get_output(stderr, stderr_target)
-        else:
-            pipe_exc = None
-            stdout_out = None
-            stderr_out = None
-
-        log.info("Closing main PAExec pipe")
-        main_pipe.close()
-        log.info("Disconnecting from SMB Tree %s" % smb_tree.share_name)
-        smb_tree.disconnect()
-
-        if pipe_exc is not None:
-            raise pipe_exc
-
-        log.info("Unpacking PAExecMsg data from process result")
-        exe_result = PAExecMsg.unpack(exe_result_raw)
-        log.debug(str(exe_result))
-        exe_result.check_resp()
-        log.debug("Unpacking PAExecReturnBuffer from main PAExecMsg")
-        rc = PAExecReturnBuffer.unpack(exe_result.buffer)
-        log.debug(str(rc))
-
-        return_code = rc.return_code
-        log.info("Process finished with exit code: %d" % return_code)
-        log.debug("RC: %d" % return_code)
-        return stdout_out, stderr_out, return_code
+        return stdout_target, stderr_target
 
     def _create_smb_objects(self) -> tuple[Session, Service]:
         # The smbprotocol Connection and Session objects keep the protocol
@@ -873,6 +912,26 @@ class Client:
         # remove the responses from the SMB outstanding requests
         create_recv(create_req)
         close_recv(close_req)
+
+
+@contextlib.contextmanager
+def _closing(close: c.Callable[[], object], name: str) -> c.Generator[None]:
+    """
+    Calls close once the block exits. If the block raised, a failure in close
+    is logged instead of raised so it doesn't replace the original exception.
+    """
+    try:
+        yield
+    except BaseException:
+        log.info("Closing %s after an error", name)
+        try:
+            close()
+        except Exception:
+            log.warning("Failed to close %s after an earlier error", name, exc_info=True)
+        raise
+
+    log.info("Closing %s", name)
+    close()
 
 
 def _is_reader(value: object) -> t.TypeGuard[BinaryReader]:

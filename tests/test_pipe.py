@@ -27,6 +27,7 @@ from pypsexec._pipe import (
     FSCTLPipeWait,
     InputPipe,
     OutputPipeReader,
+    TheadCloseTimeoutWarning,
 )
 from pypsexec.pipe import (
     OutputPipe,
@@ -60,17 +61,61 @@ def _pipe_exception(status: int) -> SMBResponseException:
     return SMBResponseException(header)
 
 
+class FakeRequest:
+    """A sent SMB request, cancel() is what OutputPipeReader calls to stop a pending read."""
+
+    def __init__(self, cancel_error: Exception | None = None) -> None:
+        self.cancelled = threading.Event()
+        self._cancel_error = cancel_error
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        if self._cancel_error is not None:
+            raise self._cancel_error
+
+
+class Pending:
+    """A read response that is only returned once the read is cancelled, like a pipe of a running process.
+
+    The server answers a cancelled read with STATUS_CANCELLED, or with data if the read had already completed.
+    """
+
+    def __init__(self, data: bytes | None = None) -> None:
+        self.data = data
+
+
+class Gate:
+    """A read response that is only returned once release is set, like output from a process still running."""
+
+    def __init__(self, release: threading.Event, response: bytes | BaseException) -> None:
+        self.release = release
+        self.response = response
+
+
 class FakePipe:
-    def __init__(self, responses: c.Iterable[bytes | BaseException]) -> None:
+    def __init__(self, responses: c.Iterable[bytes | BaseException | Pending | Gate]) -> None:
         self.responses = list(responses)
         self.closed = False
         self.read_lengths: list[int] = []
+        self.pending = threading.Event()
 
-    def read(self, _offset: int, length: int, **_kwargs: object) -> tuple[str, c.Callable[[object], bytes]]:
+    def read(self, _offset: int, length: int, **_kwargs: object) -> tuple[str, c.Callable[[FakeRequest], bytes]]:
         self.read_lengths.append(length)
         response = self.responses.pop(0)
 
-        def read_resp(_request: object) -> bytes:
+        def read_resp(request: FakeRequest) -> bytes:
+            if isinstance(response, Gate):
+                self.pending.set()
+                assert response.release.wait(5), "gated read was not released"
+                if isinstance(response.response, BaseException):
+                    raise response.response
+                return response.response
+            if isinstance(response, Pending):
+                self.pending.set()
+                assert request.cancelled.wait(5), "pending read was not cancelled"
+                if response.data is None:
+                    raise _pipe_exception(NtStatus.STATUS_CANCELLED)
+                return response.data
             if isinstance(response, BaseException):
                 raise response
             return response
@@ -86,7 +131,7 @@ FakePipeFactory = c.Callable[..., FakePipe]
 
 @pytest.fixture
 def fake_pipe(monkeypatch: pytest.MonkeyPatch) -> FakePipeFactory:
-    def setup(*responses: bytes | BaseException) -> FakePipe:
+    def setup(*responses: bytes | BaseException | Pending | Gate) -> FakePipe:
         pipe = FakePipe(responses)
 
         def open_pipe(*_args: object, **_kwargs: object) -> FakePipe:
@@ -98,11 +143,23 @@ def fake_pipe(monkeypatch: pytest.MonkeyPatch) -> FakePipeFactory:
     return setup
 
 
-def _tree(max_read_size: int | None = 8388608) -> mock.MagicMock:
+def _tree(max_read_size: int | None = 8388608, cancel_error: Exception | None = None) -> mock.MagicMock:
     tree = mock.MagicMock()
-    tree.session.connection.send.return_value = "request"
+
+    def send(*_args: object, **_kwargs: object) -> FakeRequest:
+        return FakeRequest(cancel_error)
+
+    tree.session.connection.send.side_effect = send
     tree.session.connection.max_read_size = max_read_size
     return tree
+
+
+def _start(tree: mock.MagicMock, target: BinaryWriter | OutputPipe | None) -> OutputPipeReader:
+    first_sent = threading.Event()
+    pipe_reader = OutputPipeReader(tree, "name", target, threading.Lock(), first_sent)
+    pipe_reader.start()
+    first_sent.wait()
+    return pipe_reader
 
 
 def _run(
@@ -140,6 +197,117 @@ class TestOutputPipeReader:
         actual = _run(_tree(max_read_size), io.BytesIO())
         assert actual.exception is None
         assert pipe.read_lengths == [expected, expected]
+
+    def test_close_cancel(self, fake_pipe: FakePipeFactory) -> None:
+        pipe = fake_pipe(b"data", Pending())
+        target = mock.MagicMock()
+        pipe_reader = _start(_tree(), target)
+        assert pipe.pending.wait(5)
+
+        pipe_reader.close(cancel=True)
+        assert not pipe_reader.is_alive()
+        assert pipe_reader.exception is None
+        assert pipe.closed
+        # The output is incomplete so the target isn't flushed.
+        assert target.mock_calls == [mock.call.write(b"data")]
+
+    def test_close_cancel_discards_late_output(self, fake_pipe: FakePipeFactory) -> None:
+        # The read completed with data before the server processed the cancel.
+        pipe = fake_pipe(b"data", Pending(b"late"))
+        target = io.BytesIO()
+        pipe_reader = _start(_tree(), target)
+        assert pipe.pending.wait(5)
+
+        pipe_reader.close(cancel=True)
+        assert not pipe_reader.is_alive()
+        assert pipe_reader.exception is None
+        assert target.getvalue() == b"data"
+        # No more reads are sent once closed.
+        assert len(pipe.read_lengths) == 2
+        assert pipe.closed
+
+    def test_close_cancel_failure_ignored(self, fake_pipe: FakePipeFactory) -> None:
+        pipe = fake_pipe(Pending())
+        pipe_reader = _start(_tree(cancel_error=OSError("cancel failure")), io.BytesIO())
+        assert pipe.pending.wait(5)
+
+        pipe_reader.close(cancel=True)
+        assert not pipe_reader.is_alive()
+        assert pipe_reader.exception is None
+
+    @pytest.mark.parametrize("timeout", [0.1, 0])
+    def test_close_timeout_cancels_open_pipe(self, fake_pipe: FakePipeFactory, timeout: float) -> None:
+        # The remote pipe stays open after the process exits when a child process inherited it.
+        pipe = fake_pipe(b"data", Pending())
+        target = io.BytesIO()
+        pipe_reader = _start(_tree(), target)
+        assert pipe.pending.wait(5)
+
+        with pytest.warns(TheadCloseTimeoutWarning, match="Set output_close_timeout on run_executable"):
+            pipe_reader.close(timeout=timeout)
+        assert not pipe_reader.is_alive()
+        assert pipe_reader.exception is None
+        assert target.getvalue() == b"data"
+        assert pipe.closed
+
+    def test_close_without_timeout_waits_for_pipe_close(self, fake_pipe: FakePipeFactory) -> None:
+        # A child process that inherited the pipe writes more output then exits, closing it.
+        release = threading.Event()
+        pipe = fake_pipe(b"data", Gate(release, b"child"), Gate(release, _pipe_exception(NtStatus.STATUS_PIPE_BROKEN)))
+        target = io.BytesIO()
+        pipe_reader = _start(_tree(), target)
+        assert pipe.pending.wait(5)
+
+        close_thread = threading.Thread(target=pipe_reader.close, kwargs={"timeout": None})
+        close_thread.start()
+        close_thread.join(0.2)
+        assert close_thread.is_alive()
+
+        release.set()
+        close_thread.join(5)
+        assert not close_thread.is_alive()
+        assert not pipe_reader.is_alive()
+        assert pipe_reader.exception is None
+        assert target.getvalue() == b"datachild"
+
+    def test_close_thread_not_stopped(
+        self,
+        fake_pipe: FakePipeFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(OutputPipeReader, "_CANCEL_TIMEOUT", 0.1)
+        fake_pipe(b"data", b"late", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+        writing = threading.Event()
+        release = threading.Event()
+        written: list[bytes] = []
+
+        class BlockingWriter:
+            def write(self, data: bytes) -> None:
+                written.append(data)
+                writing.set()
+                assert release.wait(5)
+
+        pipe_reader = _start(_tree(), BlockingWriter())
+        assert writing.wait(5)
+
+        pipe_reader.close(cancel=True)
+        assert pipe_reader.is_alive()
+        assert "did not stop after its read was cancelled" in caplog.text
+
+        # The thread stops without writing anything else once the blocked write returns.
+        release.set()
+        pipe_reader.join(5)
+        assert not pipe_reader.is_alive()
+        assert written == [b"data"]
+
+    def test_cancelled_read_not_closed_is_error(self, fake_pipe: FakePipeFactory) -> None:
+        # STATUS_CANCELLED is only expected after close() cancelled the read.
+        fake_pipe(_pipe_exception(NtStatus.STATUS_CANCELLED))
+
+        actual = _run(_tree(), io.BytesIO())
+        assert isinstance(actual.exception, SMBResponseException)
+        assert actual.exception.status == NtStatus.STATUS_CANCELLED
 
     def test_writes_to_target(self, fake_pipe: FakePipeFactory) -> None:
         pipe = fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))

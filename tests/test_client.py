@@ -7,6 +7,7 @@ import collections.abc as c
 import inspect
 import io
 import os
+import threading
 import time
 import typing as t
 import uuid
@@ -53,6 +54,7 @@ from pypsexec._paexec import (
 )
 from pypsexec._pipe import (
     InputPipe,
+    OutputPipeReader,
 )
 from pypsexec._scmr import (
     EnumServiceState,
@@ -74,6 +76,20 @@ from pypsexec.pipe import (
 
 def _magic_mock(*_args: object, **_kwargs: object) -> mock.MagicMock:
     return mock.MagicMock()
+
+
+class _CancellableRequest:
+    """A sent SMB request, cancel() is what OutputPipeReader calls to stop a pending read."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+
+
+def _send_request(*_args: object, **_kwargs: object) -> _CancellableRequest:
+    return _CancellableRequest()
 
 
 def _pipe_exception(status: int) -> SMBResponseException:
@@ -355,21 +371,36 @@ class TestClient:
         stderr: c.Iterable[bytes] = (),
         rc: int = 0,
         result_msg_id: PAExecMsgId = PAExecMsgId.MSGID_OK,
+        process_running: bool = False,
+        trees: list[mock.MagicMock] | None = None,
+        output_pipes: list[mock.MagicMock] | None = None,
     ) -> mock.MagicMock:
-        """Mocks the SMB layer of run_executable, stdout/stderr are the chunks returned by each pipe."""
+        """
+        Mocks the SMB layer of run_executable, stdout/stderr are the chunks returned by each pipe.
+
+        If process_running is set the output pipes are not closed by the remote end after the chunks, a read then
+        blocks until it is cancelled like a pipe of a process that is still running. The IPC$ trees and output pipes
+        created are added to trees and output_pipes if set.
+        """
+        end: list[bytes | SMBResponseException] = (
+            [] if process_running else [_pipe_exception(NtStatus.STATUS_PIPE_BROKEN)]
+        )
         pipes: dict[str, list[bytes | SMBResponseException]] = {
-            client._stdout_pipe_name: list(stdout) + [_pipe_exception(NtStatus.STATUS_PIPE_BROKEN)],
-            client._stderr_pipe_name: list(stderr) + [_pipe_exception(NtStatus.STATUS_PIPE_BROKEN)],
+            client._stdout_pipe_name: list(stdout) + end,
+            client._stderr_pipe_name: list(stderr) + end,
         }
 
         def open_output_pipe(_tree: object, name: str, *_args: object, **_kwargs: object) -> mock.MagicMock:
             responses = pipes[name]
             output_pipe = mock.MagicMock()
 
-            def read(*_args: object, **_kwargs: object) -> tuple[str, c.Callable[[object], bytes]]:
-                response = responses.pop(0)
+            def read(*_args: object, **_kwargs: object) -> tuple[str, c.Callable[[_CancellableRequest], bytes]]:
+                response = responses.pop(0) if responses else None
 
-                def read_resp(_request: object) -> bytes:
+                def read_resp(request: _CancellableRequest) -> bytes:
+                    if response is None:
+                        assert request.cancelled.wait(5), "pending read was not cancelled"
+                        raise _pipe_exception(NtStatus.STATUS_CANCELLED)
                     if isinstance(response, BaseException):
                         raise response
                     return response
@@ -377,6 +408,8 @@ class TestClient:
                 return "msg", read_resp
 
             output_pipe.read.side_effect = read
+            if output_pipes is not None:
+                output_pipes.append(output_pipe)
             return output_pipe
 
         main_pipe = mock.MagicMock()
@@ -397,6 +430,9 @@ class TestClient:
         def tree_connect(*_args: object, **_kwargs: object) -> mock.MagicMock:
             tree = mock.MagicMock()
             tree.session.connection.max_read_size = 8388608
+            tree.session.connection.send.side_effect = _send_request
+            if trees is not None:
+                trees.append(tree)
             return tree
 
         monkeypatch.setattr("pypsexec.client.TreeConnect", tree_connect)
@@ -477,6 +513,177 @@ class TestClient:
         with pytest.raises(SMBResponseException):
             client.run_executable("whoami", stdin=b"input")
         input_pipe.close.assert_called_once_with()
+
+    def _failing_stdin(self) -> c.Iterator[bytes]:
+        yield b"input"
+        raise ValueError("stdin failure")
+
+    def test_proc_failure_stops_output_readers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        output_pipes: list[mock.MagicMock] = []
+        main_pipe = self._mock_run(
+            monkeypatch, client, stdout=[b"out"], process_running=True, trees=trees, output_pipes=output_pipes
+        )
+        stdout = io.BytesIO()
+
+        with pytest.raises(ValueError, match="stdin failure"):
+            client.run_executable("whoami", stdout=stdout, stdin=self._failing_stdin)
+
+        # The process is still running, its output pipes are left open by the remote end so the readers are
+        # cancelled rather than waited on, the result is never read.
+        assert len(output_pipes) == 2
+        for output_pipe in output_pipes:
+            output_pipe.close.assert_called_once_with(get_attributes=False)
+        assert not [t for t in threading.enumerate() if isinstance(t, OutputPipeReader)]
+        assert main_pipe.read.call_count == 1
+        main_pipe.close.assert_called_once_with()
+        assert len(trees) == 1
+        trees[0].disconnect.assert_called_once_with()
+        assert stdout.getvalue() == b"out"
+
+    def test_proc_result_read_failure_stops_output_readers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        output_pipes: list[mock.MagicMock] = []
+        main_pipe = self._mock_run(monkeypatch, client, process_running=True, trees=trees, output_pipes=output_pipes)
+        main_pipe.read.side_effect = [
+            PAExecMsg(msg_id=PAExecMsgId.MSGID_OK, unique_id=client._unique_id).pack(),
+            KeyboardInterrupt(),
+        ]
+
+        with pytest.raises(KeyboardInterrupt):
+            client.run_executable("whoami")
+
+        for output_pipe in output_pipes:
+            output_pipe.close.assert_called_once_with(get_attributes=False)
+        assert not [t for t in threading.enumerate() if isinstance(t, OutputPipeReader)]
+        main_pipe.close.assert_called_once_with()
+        trees[0].disconnect.assert_called_once_with()
+
+    def test_proc_settings_failure_closes_main_pipe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        output_pipes: list[mock.MagicMock] = []
+        main_pipe = self._mock_run(monkeypatch, client, trees=trees, output_pipes=output_pipes)
+        main_pipe.read.side_effect = [
+            PAExecMsg(msg_id=PAExecMsgId.MSGID_FAILED, unique_id=client._unique_id, buffer=b"").pack(),
+        ]
+
+        with pytest.raises(PAExecException):
+            client.run_executable("whoami")
+
+        assert output_pipes == []
+        main_pipe.close.assert_called_once_with()
+        trees[0].disconnect.assert_called_once_with()
+
+    def test_proc_main_pipe_open_failure_disconnects_tree(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        self._mock_run(monkeypatch, client, trees=trees)
+
+        def open_main_pipe(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            raise _pipe_exception(NtStatus.STATUS_ACCESS_DENIED)
+
+        monkeypatch.setattr("pypsexec.client.open_pipe", open_main_pipe)
+
+        with pytest.raises(SMBResponseException):
+            client.run_executable("whoami")
+        trees[0].disconnect.assert_called_once_with()
+
+    def test_proc_cleanup_failure_keeps_original_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        main_pipe = self._mock_run(monkeypatch, client, process_running=True, trees=trees)
+        main_pipe.close.side_effect = OSError("main pipe close failure")
+        input_pipe = mock.MagicMock()
+        input_pipe.close.side_effect = OSError("stdin close failure")
+        monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock(return_value=input_pipe))
+        tree_disconnect_failure = OSError("tree disconnect failure")
+
+        def tree_connect(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            tree = mock.MagicMock()
+            tree.session.connection.max_read_size = 8388608
+            tree.session.connection.send.side_effect = _send_request
+            tree.disconnect.side_effect = tree_disconnect_failure
+            trees.append(tree)
+            return tree
+
+        monkeypatch.setattr("pypsexec.client.TreeConnect", tree_connect)
+
+        with pytest.raises(ValueError, match="stdin failure"):
+            client.run_executable("whoami", stdin=self._failing_stdin)
+
+        input_pipe.close.assert_called_once_with()
+        main_pipe.close.assert_called_once_with()
+        trees[0].disconnect.assert_called_once_with()
+
+    def test_proc_close_failure_raised_on_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        trees: list[mock.MagicMock] = []
+        main_pipe = self._mock_run(monkeypatch, client, trees=trees)
+        main_pipe.close.side_effect = OSError("main pipe close failure")
+
+        with pytest.raises(OSError, match="main pipe close failure"):
+            client.run_executable("whoami")
+        trees[0].disconnect.assert_called_once_with()
+
+    @pytest.mark.parametrize("value", [-2, -0.5])
+    def test_proc_invalid_output_close_timeout(self, value: float) -> None:
+        client = Client("server", "username", "password")
+        with pytest.raises(ValueError, match="output_close_timeout must be -1 or 0 or greater"):
+            client.run_executable("whoami", output_close_timeout=value)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, 5),
+            (30, 30),
+            (0, 0),
+            (-1, None),
+        ],
+    )
+    def test_proc_output_close_timeout(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        value: float | None,
+        expected: float | None,
+    ) -> None:
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client, stdout=[b"out"])
+        monkeypatch.setattr("pypsexec.client.time.monotonic", lambda: 100.0)
+        timeouts: list[float | None] = []
+        original_close = OutputPipeReader.close
+
+        def close(reader: OutputPipeReader, cancel: bool = False, timeout: float | None = 5) -> None:
+            timeouts.append(timeout)
+            original_close(reader, cancel=cancel, timeout=timeout)
+
+        monkeypatch.setattr(OutputPipeReader, "close", close)
+
+        if value is None:
+            actual = client.run_executable("whoami")
+        else:
+            actual = client.run_executable("whoami", output_close_timeout=value)
+        assert actual == (b"out", b"", 0)
+        assert timeouts == [expected, expected]
+
+    def test_proc_output_close_timeout_shared(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        self._mock_run(monkeypatch, client)
+        timeouts: list[float | None] = []
+        now = [100.0]
+        monkeypatch.setattr("pypsexec.client.time.monotonic", lambda: now[0])
+
+        def close(_reader: OutputPipeReader, _cancel: bool = False, timeout: float | None = 5) -> None:
+            timeouts.append(timeout)
+            # stdout takes 3 seconds to close, stderr only gets what is left of the 5 seconds.
+            now[0] += 3
+
+        monkeypatch.setattr(OutputPipeReader, "close", close)
+
+        client.run_executable("whoami", output_close_timeout=5)
+        assert timeouts == [5, 2]
 
     def test_proc_capture_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = Client("server", "username", "password")
