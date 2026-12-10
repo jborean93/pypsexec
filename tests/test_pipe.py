@@ -64,8 +64,10 @@ class FakePipe:
     def __init__(self, responses: c.Iterable[bytes | BaseException]) -> None:
         self.responses = list(responses)
         self.closed = False
+        self.read_lengths: list[int] = []
 
-    def read(self, *_args: object, **_kwargs: object) -> tuple[str, c.Callable[[object], bytes]]:
+    def read(self, _offset: int, length: int, **_kwargs: object) -> tuple[str, c.Callable[[object], bytes]]:
+        self.read_lengths.append(length)
         response = self.responses.pop(0)
 
         def read_resp(_request: object) -> bytes:
@@ -96,9 +98,10 @@ def fake_pipe(monkeypatch: pytest.MonkeyPatch) -> FakePipeFactory:
     return setup
 
 
-def _tree() -> mock.MagicMock:
+def _tree(max_read_size: int | None = 8388608) -> mock.MagicMock:
     tree = mock.MagicMock()
     tree.session.connection.send.return_value = "request"
+    tree.session.connection.max_read_size = max_read_size
     return tree
 
 
@@ -117,6 +120,27 @@ def _run(
 
 
 class TestOutputPipeReader:
+    @pytest.mark.parametrize(
+        ("max_read_size", "expected"),
+        [
+            (8388608, 65536),
+            (65536, 65536),
+            (4096, 4096),
+            (None, 65536),
+        ],
+    )
+    def test_read_size(
+        self,
+        fake_pipe: FakePipeFactory,
+        max_read_size: int | None,
+        expected: int,
+    ) -> None:
+        pipe = fake_pipe(b"data", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
+
+        actual = _run(_tree(max_read_size), io.BytesIO())
+        assert actual.exception is None
+        assert pipe.read_lengths == [expected, expected]
+
     def test_writes_to_target(self, fake_pipe: FakePipeFactory) -> None:
         pipe = fake_pipe(b"first", b"second", _pipe_exception(NtStatus.STATUS_PIPE_BROKEN))
         target = io.BytesIO()

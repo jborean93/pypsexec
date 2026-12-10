@@ -394,7 +394,12 @@ class TestClient:
         def open_main_pipe(*_args: object, **_kwargs: object) -> mock.MagicMock:
             return main_pipe
 
-        monkeypatch.setattr("pypsexec.client.TreeConnect", _magic_mock)
+        def tree_connect(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            tree = mock.MagicMock()
+            tree.session.connection.max_read_size = 8388608
+            return tree
+
+        monkeypatch.setattr("pypsexec.client.TreeConnect", tree_connect)
         monkeypatch.setattr("pypsexec.client.open_pipe", open_main_pipe)
         monkeypatch.setattr("pypsexec.client.InputPipe", mock.MagicMock())
         monkeypatch.setattr("pypsexec._pipe.open_pipe", open_output_pipe)

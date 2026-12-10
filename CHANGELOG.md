@@ -20,6 +20,7 @@
     * Passing an object with `asynchronous` or `interactive` set raises an error as no output is available, like `stdin` already does
     * Passing a `pypsexec.pipe.OutputPipe` class is deprecated and will be removed in a future version
     * Errors raised while reading or handling the output are now raised by `run_executable()` instead of being lost in the background thread
+* Improved the speed of receiving large `stdout` and `stderr` output, the output pipes are now read in up to 64KiB chunks instead of 1KiB
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
 * `remove_service()` and `cleanup()` no longer fail with `ERROR_SERVICE_MARKED_FOR_DELETE` when the service has already been deleted, like by `cleanup()` on another client
 * `create_service()` now waits up to 30 seconds for an existing service with the same name that is marked for deletion to be removed, instead of reusing it
