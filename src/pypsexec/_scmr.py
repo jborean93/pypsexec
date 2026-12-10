@@ -284,67 +284,115 @@ class ServiceInfo(t.TypedDict):
     service_status: ServiceStatus
 
 
+class SCManager:
+    def __init__(self, smb_session: Session) -> None:
+        """
+        A handle to the Service Control Manager (SCM) on the remote host.
+
+        Opening it connects to the IPC$ tree, opens and binds the svcctl pipe,
+        and calls ROpenSCManagerW. It is opened once and shared by each
+        Service on the host rather than each Service doing that itself.
+
+        :param smb_session: A connected SMB Session that can be used to connect
+            to the IPC$ tree.
+        """
+        self.smb_session = smb_session
+        self._api: SCMRApi | None = None
+        self._handle: bytes | None = None
+
+    @property
+    def is_open(self) -> bool:
+        return self._api is not None
+
+    def open(self) -> None:
+        if self._api is not None:
+            log.debug("Handle for SCMR on %s is already open" % self.smb_session.connection.server_name)
+            return
+
+        # connect to the SCMR Endpoint
+        log.info("Opening handle for SCMR on %s" % self.smb_session.connection.server_name)
+        api = SCMRApi(self.smb_session)
+        try:
+            api.open()
+            handle = api.open_sc_manager_w(
+                self.smb_session.connection.server_name,
+                None,
+                DesiredAccess.SC_MANAGER_CONNECT
+                | DesiredAccess.SC_MANAGER_CREATE_SERVICE
+                | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
+            )
+        except BaseException:
+            try:
+                api.close()
+            except Exception:
+                log.debug("Failed to close SCMR bindings after failing to open the SCM handle", exc_info=True)
+            raise
+
+        self._api = api
+        self._handle = handle
+
+    def close(self) -> None:
+        """Closes the SCM handle and SCMR bindings, any Service handles opened through it are no longer valid."""
+        api = self._api
+        if api is None:
+            return
+
+        handle = self._handle
+        self._api = None
+        self._handle = None
+        try:
+            if handle:
+                log.info("Closing SCMR handle")
+                api.close_service_handle_w(handle)
+        finally:
+            log.info("Closing bindings for SCMR")
+            api.close()
+
+    def enum_services(self, service_type: int, service_state: int) -> list[ServiceInfo]:
+        api, handle = self.get()
+        return api.enum_services_status_w(handle, service_type, service_state)
+
+    def get(self) -> tuple[SCMRApi, bytes]:
+        """Returns the SCMR API and the SCM handle, open() must have been called."""
+        if self._api is None or self._handle is None:
+            raise PypsexecException(
+                "The SCMR handle for %s is not open, call open() first" % self.smb_session.connection.server_name
+            )
+        return self._api, self._handle
+
+
 class Service:
-    def __init__(self, name: str, smb_session: Session) -> None:
+    def __init__(self, name: str, scm: SCManager) -> None:
         """
         Higher-level interface over SCMR to manage Windows services. This is
         customised for the PAExec service to really just be used in that
         scenario.
 
         :param name: The name of the service
-        :param smb_session: A connected SMB Session that can be used to connect
-            to the IPC$ tree.
+        :param scm: The SCManager of the host the service is on, it must be
+            open before calling any of the service methods.
         """
         self.name = name
-        self.smb_session = smb_session
+        self.scm = scm
 
         self._handle: bytes | None = None
-        self._scmr: SCMRApi | None = None
-        self._scmr_handle: bytes | None = None
-
-    def open(self) -> None:
-        if self._scmr:
-            log.debug("Handle for SCMR on %s is already open" % self.smb_session.connection.server_name)
-            return
-
-        # connect to the SCMR Endpoint
-        log.info("Opening handle for SCMR on %s" % self.smb_session.connection.server_name)
-        self._scmr = SCMRApi(self.smb_session)
-        self._scmr.open()
-        self._scmr_handle = self._scmr.open_sc_manager_w(
-            self.smb_session.connection.server_name,
-            None,
-            DesiredAccess.SC_MANAGER_CONNECT
-            | DesiredAccess.SC_MANAGER_CREATE_SERVICE
-            | DesiredAccess.SC_MANAGER_ENUMERATE_SERVICE,
-        )
 
     def close(self) -> None:
-        if not self._scmr:
+        """Closes the handle to the service if open, the SCManager is left open."""
+        handle = self._handle
+        if not handle:
             return
 
-        if self._handle:
-            log.info("Closing Service handle for service %s" % self.name)
-            self._scmr.close_service_handle_w(self._handle)
-            self._handle = None
+        self._handle = None
+        if not self.scm.is_open:
+            # The handle was closed along with the SCM handle it was opened from.
+            return
 
-        if self._scmr_handle:
-            log.info("Closing SCMR handle")
-            self._scmr.close_service_handle_w(self._scmr_handle)
-            self._scmr_handle = None
-
-        log.info("Closing bindings for SCMR")
-        self._scmr.close()
-        self._scmr = None
-
-    def _get_scmr(self) -> tuple[SCMRApi, bytes]:
-        """Returns the SCMR API and the SCMR handle, open() must have been called."""
-        if self._scmr is None or self._scmr_handle is None:
-            raise PypsexecException("The SCMR handle for service %s is not open, call open() first" % self.name)
-        return self._scmr, self._scmr_handle
+        log.info("Closing Service handle for service %s" % self.name)
+        self.scm.get()[0].close_service_handle_w(handle)
 
     def start(self) -> None:
-        scmr = self._get_scmr()[0]
+        scmr = self.scm.get()[0]
         handle = self._open_service()
         if handle is None:
             raise PypsexecException("Cannot start service %s as it does not exist" % self.name)
@@ -356,7 +404,7 @@ class Service:
                 raise exc
 
     def stop(self) -> None:
-        scmr = self._get_scmr()[0]
+        scmr = self.scm.get()[0]
         handle = self._open_service()
         if handle is None:
             raise PypsexecException("Cannot stop service %s as it does not exist" % self.name)
@@ -378,7 +426,7 @@ class Service:
             SCM only removes a service once it has stopped and all handles to
             it are closed.
         """
-        scmr, scmr_handle = self._get_scmr()
+        scmr, scmr_handle = self.scm.get()
         if self._handle:
             return
 
@@ -424,7 +472,7 @@ class Service:
             time.sleep(0.5)
 
     def delete(self) -> None:
-        scmr = self._get_scmr()[0]
+        scmr = self.scm.get()[0]
         handle = self._open_service()
         if handle is None:
             return
@@ -450,7 +498,7 @@ class Service:
         if self._handle:
             return self._handle
 
-        scmr, scmr_handle = self._get_scmr()
+        scmr, scmr_handle = self.scm.get()
 
         # connect to the desired service in question
         desired_access = (

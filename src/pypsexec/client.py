@@ -63,6 +63,7 @@ from pypsexec._pipe import (
 )
 from pypsexec._scmr import (
     EnumServiceState,
+    SCManager,
     Service,
     ServiceType,
 )
@@ -151,7 +152,7 @@ class Client:
         self._unique_id = get_unique_id(self.pid, self._comp_name)
         log.info("Generated unique ID for PyPsexec Client: %d" % self._unique_id)
         self._service_created = False
-        self._session, self._service = self._create_smb_objects()
+        self._session, self._scm, self._service = self._create_smb_objects()
 
     @property
     def connection(self) -> Connection:
@@ -201,19 +202,22 @@ class Client:
         if self._session.connection.transport is not None:
             # The connection has been used before, i.e. this is a reconnect
             # after disconnect() or a failed connect(), so cannot be reused.
-            self._session, self._service = self._create_smb_objects()
+            self._session, self._scm, self._service = self._create_smb_objects()
 
         log.info("Setting up SMB Connection to %s:%d" % (self.server, self.port))
         self._session.connection.connect(timeout=timeout)
         log.info("Authenticating SMB Session")
         self._session.connect()
-        log.info("Opening handle to SCMR and PAExec service")
-        self._service.open()
+        log.info("Opening handle to SCMR")
+        self._scm.open()
 
     def disconnect(self) -> None:
         log.info("Closing handle of PAExec service and SCMR")
         try:
-            self._service.close()
+            try:
+                self._service.close()
+            finally:
+                self._scm.close()
         finally:
             # The transport is only created in connect(), skip if the client
             # was never connected or the connection failed before it was set.
@@ -289,19 +293,22 @@ class Client:
         Before calling this function, the connect() function must have already
         been called.
         """
-        scmr, scmr_handle = self._service._get_scmr()
-        services = scmr.enum_services_status_w(
-            scmr_handle, ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL
-        )
+        services = self._scm.enum_services(ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL)
         for service in services:
             if service["service_name"].lower().startswith("paexec"):
-                svc = Service(service["service_name"], self._session)
-                svc.open()
-                svc.delete()
+                # delete() closes the service handle it opens, close() is for when it fails before that.
+                svc = Service(service["service_name"], self._scm)
+                with _closing(svc.close, f"handle for service {svc.name}"):
+                    svc.delete()
 
         smb_tree = TreeConnect(self._session, r"\\%s\ADMIN$" % self.server)
+        log.info("Connecting to SMB Tree %s" % smb_tree.share_name)
         smb_tree.connect()
+        with _closing(smb_tree.disconnect, f"SMB Tree {smb_tree.share_name}"):
+            self._delete_paexec_files(smb_tree)
 
+    def _delete_paexec_files(self, smb_tree: TreeConnect) -> None:
+        """Deletes any PAExec-*.exe files in the ADMIN$ share."""
         share = Open(smb_tree, "")
         create_msg, create_recv = share.create(
             ImpersonationLevel.Impersonation,
@@ -875,14 +882,15 @@ class Client:
 
         return stdout_target, stderr_target
 
-    def _create_smb_objects(self) -> tuple[Session, Service]:
+    def _create_smb_objects(self) -> tuple[Session, SCManager, Service]:
         # The smbprotocol Connection and Session objects keep the protocol
         # state like the message sequence window and session keys so cannot
         # be reused after a disconnect. A fresh set is needed for each new
         # connection. The connection is accessed through the session.
         connection = Connection(uuid.uuid4(), self.server, self.port)
         session = Session(connection, self._username, self._password, require_encryption=self._encrypt)
-        return session, Service(self.service_name, session)
+        scm = SCManager(session)
+        return session, scm, Service(self.service_name, scm)
 
     def _empty_queue(self, queue: Queue[bytes]) -> bytes:
         data = b""
