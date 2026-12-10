@@ -887,6 +887,65 @@ class TestClient:
             f"Cannot write {name} to an object on an interactive or asynchronous process, the output is not available"
         )
 
+    def test_delete_file_retries_cannot_delete(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        sleeps: list[float] = []
+        monkeypatch.setattr("pypsexec.client.time.sleep", sleeps.append)
+        delete_once = mock.Mock(side_effect=[_pipe_exception(NtStatus.STATUS_CANNOT_DELETE), None])
+        monkeypatch.setattr(client, "_delete_file_once", delete_once)
+        tree = mock.MagicMock()
+
+        client._delete_file(tree, "PAExec.exe")
+
+        assert sleeps == [0.2]
+        assert delete_once.call_args_list == [mock.call(tree, "PAExec.exe")] * 2
+
+    def test_delete_file_cannot_delete_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        now = iter([0.0, 5.0, 10.0])
+        monkeypatch.setattr("pypsexec.client.time.monotonic", lambda: next(now))
+        monkeypatch.setattr("pypsexec.client.time.sleep", mock.Mock())
+        error = _pipe_exception(NtStatus.STATUS_CANNOT_DELETE)
+        delete_once = mock.Mock(side_effect=error)
+        monkeypatch.setattr(client, "_delete_file_once", delete_once)
+
+        with pytest.raises(SMBResponseException) as exc:
+            client._delete_file(mock.MagicMock(), "PAExec.exe", timeout=10)
+
+        assert exc.value is error
+        assert delete_once.call_count == 2
+
+    def test_delete_file_other_error_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        error = _pipe_exception(NtStatus.STATUS_ACCESS_DENIED)
+        delete_once = mock.Mock(side_effect=error)
+        monkeypatch.setattr(client, "_delete_file_once", delete_once)
+
+        with pytest.raises(SMBResponseException) as exc:
+            client._delete_file(mock.MagicMock(), "PAExec.exe")
+
+        assert exc.value is error
+        delete_once.assert_called_once()
+
+    def test_delete_file_create_failure_receives_close(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        client._session = mock.MagicMock()
+        client._session.connection.send_compound.return_value = ("create-req", "close-req")
+        error = _pipe_exception(NtStatus.STATUS_CANNOT_DELETE)
+        create_recv = mock.Mock(side_effect=error)
+        close_recv = mock.Mock(side_effect=_pipe_exception(NtStatus.STATUS_CANNOT_DELETE))
+        file_open = mock.MagicMock()
+        file_open.create.return_value = ("create-msg", create_recv)
+        file_open.close.return_value = ("close-msg", close_recv)
+        monkeypatch.setattr("pypsexec.client.Open", mock.Mock(return_value=file_open))
+
+        with pytest.raises(SMBResponseException) as exc:
+            client._delete_file_once(mock.MagicMock(), "PAExec.exe")
+
+        assert exc.value is error
+        create_recv.assert_called_once_with("create-req")
+        close_recv.assert_called_once_with("close-req")
+
 
 # these are the functional, they only run in the presence of env vars
 class TestClientFunctional:

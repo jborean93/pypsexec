@@ -22,6 +22,7 @@ from smbprotocol.connection import (
     NtStatus,
 )
 from smbprotocol.exceptions import (
+    CannotDelete,
     SMBResponseException,
 )
 from smbprotocol.open import (
@@ -902,7 +903,25 @@ class Client:
 
         return data
 
-    def _delete_file(self, tree: TreeConnect, name: str) -> None:
+    def _delete_file(self, tree: TreeConnect, name: str, timeout: float = 10) -> None:
+        """
+        Deletes the file, retrying for up to timeout seconds while it cannot
+        be deleted. Stopping a service only requests the stop, the executable
+        stays mapped until the service process has exited.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self._delete_file_once(tree, name)
+                return
+            except CannotDelete:
+                if time.monotonic() >= deadline:
+                    raise
+
+            log.debug("File %s cannot be deleted yet, retrying" % name)
+            time.sleep(0.2)
+
+    def _delete_file_once(self, tree: TreeConnect, name: str) -> None:
         file_open = Open(tree, name)
         create_msg, create_recv = file_open.create(
             ImpersonationLevel.Impersonation,
@@ -917,8 +936,15 @@ class Client:
         create_req, close_req = self._session.connection.send_compound(
             [create_msg, close_msg], sid=self._session.session_id, tid=tree.tree_connect_id, related=True
         )
-        # remove the responses from the SMB outstanding requests
-        create_recv(create_req)
+        # Receive both responses so neither is left in the outstanding
+        # requests. When the create fails the related close fails too, the
+        # create error is the one that matters.
+        try:
+            create_recv(create_req)
+        except SMBResponseException:
+            with contextlib.suppress(SMBResponseException):
+                close_recv(close_req)
+            raise
         close_recv(close_req)
 
 
