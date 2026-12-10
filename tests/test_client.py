@@ -58,6 +58,7 @@ from pypsexec._pipe import (
 )
 from pypsexec._scmr import (
     EnumServiceState,
+    SCManager,
     Service,
     ServiceType,
 )
@@ -159,6 +160,98 @@ class TestClient:
         monkeypatch.setattr(client, "_delete_file", record("delete_file"))
         monkeypatch.setattr("pypsexec.client.TreeConnect", _magic_mock)
         return calls
+
+    def _mock_cleanup(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        client: Client,
+        fail: c.Container[str] = (),
+    ) -> list[str]:
+        """Mocks the SCMR and SMB layers of cleanup(), returns the calls made, those in fail raise an error."""
+        calls: list[str] = []
+
+        def record(name: str) -> None:
+            calls.append(name)
+            if name in fail:
+                raise OSError(f"{name} failure")
+
+        def enum_services(*_args: object) -> list[dict[str, str]]:
+            record("enum services")
+            return [
+                {"service_name": "PAExec-a"},
+                {"service_name": "Spooler"},
+                {"service_name": "paexec-b"},
+            ]
+
+        monkeypatch.setattr(client._scm, "enum_services", enum_services)
+
+        class FakeService:
+            def __init__(self, name: str, scm: SCManager) -> None:
+                assert scm is client._scm
+                self.name = name
+
+            def delete(self) -> None:
+                record(f"delete {self.name}")
+
+            def close(self) -> None:
+                record(f"close {self.name}")
+
+        def tree_connect(*_args: object, **_kwargs: object) -> mock.MagicMock:
+            tree = mock.MagicMock()
+            tree.connect.side_effect = lambda: record("tree connect")
+            tree.disconnect.side_effect = lambda: record("tree disconnect")
+            return tree
+
+        monkeypatch.setattr("pypsexec.client.Service", FakeService)
+        monkeypatch.setattr("pypsexec.client.TreeConnect", tree_connect)
+
+        def delete_paexec_files(_tree: object) -> None:
+            record("delete files")
+
+        monkeypatch.setattr(client, "_delete_paexec_files", delete_paexec_files)
+        return calls
+
+    def test_cleanup_closes_handles(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        calls = self._mock_cleanup(monkeypatch, client)
+
+        client.cleanup()
+        # One SCManager is used for every service, they each only open and close their own service handle.
+        assert calls == [
+            "enum services",
+            "delete PAExec-a",
+            "close PAExec-a",
+            "delete paexec-b",
+            "close paexec-b",
+            "tree connect",
+            "delete files",
+            "tree disconnect",
+        ]
+
+    def test_cleanup_service_failure_closes_handle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        # The close failure is logged so the original error is raised.
+        calls = self._mock_cleanup(monkeypatch, client, fail=["delete PAExec-a", "close PAExec-a"])
+
+        with pytest.raises(OSError, match="delete PAExec-a failure"):
+            client.cleanup()
+        assert calls[-1] == "close PAExec-a"
+
+    def test_cleanup_close_failure_raised(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        calls = self._mock_cleanup(monkeypatch, client, fail=["close PAExec-a"])
+
+        with pytest.raises(OSError, match="close PAExec-a failure"):
+            client.cleanup()
+        assert calls == ["enum services", "delete PAExec-a", "close PAExec-a"]
+
+    def test_cleanup_file_failure_disconnects_tree(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = Client("server", "username", "password")
+        calls = self._mock_cleanup(monkeypatch, client, fail=["delete files", "tree disconnect"])
+
+        with pytest.raises(OSError, match="delete files failure"):
+            client.cleanup()
+        assert calls[-3:] == ["tree connect", "delete files", "tree disconnect"]
 
     def test_context_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = Client("server", "username", "password")
@@ -262,28 +355,33 @@ class TestClient:
         monkeypatch.setattr(Connection, "connect", connection_connect)
         monkeypatch.setattr(Connection, "disconnect", mock.MagicMock())
         monkeypatch.setattr(Session, "connect", mock.MagicMock())
-        monkeypatch.setattr(Service, "open", mock.MagicMock())
+        scm_open = mock.MagicMock()
+        monkeypatch.setattr(SCManager, "open", scm_open)
+        monkeypatch.setattr(SCManager, "close", mock.MagicMock())
         monkeypatch.setattr(Service, "close", mock.MagicMock())
 
         client = Client("server", "username", "password", port=1234, encrypt=False)
-        initial = (client._session.connection, client._session, client._service)
+        initial = (client._session.connection, client._session, client._scm, client._service)
 
         # The first connect uses the objects created in __init__.
         client.connect()
-        assert (client._session.connection, client._session, client._service) == initial
+        assert (client._session.connection, client._session, client._scm, client._service) == initial
 
         client.disconnect()
         client.connect()
 
         assert client._session.connection is not initial[0]
         assert client._session is not initial[1]
-        assert client._service is not initial[2]
+        assert client._scm is not initial[2]
+        assert client._service is not initial[3]
+        assert scm_open.call_count == 2
         assert client._session.connection.server_name == "server"
         assert client._session.connection.port == 1234
         assert client._session.username == "username"
         assert client._session.password == "password"
         assert client._session.require_encryption is False
-        assert client._service.smb_session is client._session
+        assert client._scm.smb_session is client._session
+        assert client._service.scm is client._scm
         assert client._service.name == client.service_name
 
     def test_connection_deprecated(self) -> None:
@@ -1172,11 +1270,7 @@ class TestClientFunctional:
         client.disconnect()
         client = Client(server, username=username, password=password)
         client.connect()
-        scmr, scmr_handle = client._service._get_scmr()
-
-        services = scmr.enum_services_status_w(
-            scmr_handle, ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL
-        )
+        services = client._scm.enum_services(ServiceType.SERVICE_WIN32_OWN_PROCESS, EnumServiceState.SERVICE_STATE_ALL)
         for service in services:
             if service["service_name"].lower().startswith("paexec"):
                 paexec_services.append(service["service_name"])

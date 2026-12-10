@@ -38,6 +38,7 @@ from pypsexec._scmr import (
     CurrentState,
     DesiredAccess,
     EnumServiceState,
+    SCManager,
     SCMRApi,
     ScmrReturnValues,
     Service,
@@ -55,16 +56,27 @@ SERVICE_STATUS = (
 )
 
 
+def _session() -> Mock:
+    session = Mock()
+    session.connection.server_name = "server"
+    return session
+
+
 class TestService:
     @pytest.fixture
     def scmr(self) -> Mock:
         return Mock(spec=SCMRApi)
 
     @pytest.fixture
-    def service(self, scmr: Mock) -> Service:
-        service = Service("pypsexectest", Mock(spec=Session))
-        service._scmr = scmr
-        service._scmr_handle = b"manager-handle"
+    def scm(self, scmr: Mock) -> SCManager:
+        scm = SCManager(_session())
+        scm._api = scmr
+        scm._handle = b"manager-handle"
+        return scm
+
+    @pytest.fixture
+    def service(self, scm: SCManager) -> Service:
+        service = Service("pypsexectest", scm)
         service._handle = b"old-service-handle"
         return service
 
@@ -91,22 +103,90 @@ class TestService:
             "start_service_w",
         ]
 
-    def test_delete_preserves_manager_connection(self, service: Service, scmr: Mock) -> None:
-        manager_handle = service._scmr_handle
+    def test_delete_preserves_manager_connection(self, service: Service, scm: SCManager, scmr: Mock) -> None:
         old_handle = service._handle
 
         service.delete()
 
         assert service._handle is None
-        assert service._scmr is scmr
-        assert service._scmr_handle == manager_handle
+        assert scm.get() == (scmr, b"manager-handle")
         scmr.close.assert_not_called()
 
+        # The service handle was closed by delete(), closing the service leaves the manager open.
+        service.close()
+        assert scmr.close_service_handle_w.call_args_list == [call(old_handle)]
+        assert scm.is_open
+
+        scm.close()
+        scm.close()
+
+        assert scmr.close_service_handle_w.call_args_list == [call(old_handle), call(b"manager-handle")]
+        scmr.close.assert_called_once_with()
+        assert not scm.is_open
+
+    def test_close_service_handle(self, service: Service, scm: SCManager, scmr: Mock) -> None:
         service.close()
         service.close()
 
-        assert scmr.close_service_handle_w.call_args_list == [call(old_handle), call(manager_handle)]
+        scmr.close_service_handle_w.assert_called_once_with(b"old-service-handle")
+        assert service._handle is None
+        assert scm.is_open
+        scmr.close.assert_not_called()
+
+    def test_close_service_after_manager_closed(self, service: Service, scm: SCManager, scmr: Mock) -> None:
+        scm.close()
+        service.close()
+
+        # Closing the manager handle closed the service handle, it isn't closed again.
+        scmr.close_service_handle_w.assert_called_once_with(b"manager-handle")
+        assert service._handle is None
+
+    def test_manager_close_failure_closes_bindings(self, scm: SCManager, scmr: Mock) -> None:
+        scmr.close_service_handle_w.side_effect = SCMRException(
+            "RCloseServiceHandleW", ScmrReturnValues.ERROR_INVALID_HANDLE, "ERROR_INVALID_HANDLE"
+        )
+
+        with pytest.raises(SCMRException):
+            scm.close()
+
         scmr.close.assert_called_once_with()
+        assert not scm.is_open
+
+    def test_service_requires_open_manager(self) -> None:
+        service = Service("pypsexectest", SCManager(_session()))
+
+        with pytest.raises(PypsexecException, match="The SCMR handle for server is not open, call open\\(\\) first"):
+            service.start()
+
+    def test_manager_open_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        api = Mock(spec=SCMRApi)
+        api.open_sc_manager_w.return_value = b"manager-handle"
+        api_factory = Mock(return_value=api)
+        monkeypatch.setattr("pypsexec._scmr.SCMRApi", api_factory)
+        scm = SCManager(_session())
+
+        scm.open()
+        scm.open()
+
+        api_factory.assert_called_once()
+        api.open.assert_called_once_with()
+        assert scm.get() == (api, b"manager-handle")
+
+    def test_manager_open_failure_closes_bindings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        api = Mock(spec=SCMRApi)
+        api.open_sc_manager_w.side_effect = SCMRException(
+            "ROpenSCManagerW", ScmrReturnValues.ERROR_ACCESS_DENIED, "ERROR_ACCESS_DENIED"
+        )
+        api.close.side_effect = OSError("close failure")
+        monkeypatch.setattr("pypsexec._scmr.SCMRApi", Mock(return_value=api))
+        scm = SCManager(_session())
+
+        # The close failure is logged so the open error is raised.
+        with pytest.raises(SCMRException, match="ROpenSCManagerW"):
+            scm.open()
+
+        api.close.assert_called_once_with()
+        assert not scm.is_open
 
     def test_delete_missing_service(self, service: Service, scmr: Mock) -> None:
         service._handle = None
@@ -393,17 +473,24 @@ class TestServiceFunctional:
                 + "Integration tests will be skipped"
             )
 
-    def _create_dummy_stopped_service(self, session: Session) -> Service:
-        service = Service("pypsexectest", session)
-        service.open()
+    @pytest.fixture
+    def scm(self, session: Session) -> c.Iterator[SCManager]:
+        scm = SCManager(session)
+        scm.open()
+        try:
+            yield scm
+        finally:
+            scm.close()
+
+    def _create_dummy_stopped_service(self, scm: SCManager) -> Service:
+        service = Service("pypsexectest", scm)
         service.create("C:\\Windows\\PAExec.exe -service")
         service.close()
         return service
 
-    def test_open_service_missing(self, session: Session) -> None:
-        service = Service("missing-service", session)
-        service.open()
-        assert service._handle is None
+    def test_open_service_missing(self, scm: SCManager) -> None:
+        service = Service("missing-service", scm)
+        assert service._open_service() is None
 
         with pytest.raises(PypsexecException) as exc:
             service.start()
@@ -414,27 +501,25 @@ class TestServiceFunctional:
         assert str(exc.value) == "Cannot stop service missing-service as it does not exist"
         service.close()
 
-    def test_open_service_existing(self, session: Session) -> None:
-        service = self._create_dummy_stopped_service(session)
+    def test_open_service_existing(self, scm: SCManager) -> None:
+        service = self._create_dummy_stopped_service(scm)
         try:
-            service.open()
             service._open_service()
             assert service._handle is not None
         finally:
             service.delete()
             service.close()
 
-    def test_delete_then_recreate_service(self, session: Session) -> None:
-        service = self._create_dummy_stopped_service(session)
+    def test_delete_then_recreate_service(self, scm: SCManager) -> None:
+        service = self._create_dummy_stopped_service(scm)
         try:
-            service.open()
             service.delete()
             assert service._handle is None
 
             service.create("C:\\Windows\\PAExec.exe -service")
             assert service._handle is not None
             service.start()
-            scmr = service._get_scmr()[0]
+            scmr = scm.get()[0]
             actual = scmr.query_service_status(service._handle)
             assert actual.current_state == CurrentState.SERVICE_RUNNING
         finally:
@@ -443,17 +528,16 @@ class TestServiceFunctional:
             finally:
                 service.close()
 
-    def test_create_existing_service(self, session: Session) -> None:
-        self._create_dummy_stopped_service(session)
-        service = Service("pypsexectest", session)
-        service.open()
+    def test_create_existing_service(self, scm: SCManager) -> None:
+        self._create_dummy_stopped_service(scm)
+        service = Service("pypsexectest", scm)
         try:
             # RCreateServiceW fails with ERROR_SERVICE_EXISTS, create() opens
             # the existing service instead.
             service.create("C:\\Windows\\PAExec.exe -service")
             assert service._handle is not None
 
-            scmr = service._get_scmr()[0]
+            scmr = scm.get()[0]
             actual = scmr.query_service_status(service._handle)
             assert actual.current_state == CurrentState.SERVICE_STOPPED
         finally:
@@ -462,12 +546,10 @@ class TestServiceFunctional:
             finally:
                 service.close()
 
-    def test_create_service_marked_for_delete(self, session: Session) -> None:
-        self._create_dummy_stopped_service(session)
-        holder = Service("pypsexectest", session)
-        deleter = Service("pypsexectest", session)
-        holder.open()
-        deleter.open()
+    def test_create_service_marked_for_delete(self, scm: SCManager) -> None:
+        self._create_dummy_stopped_service(scm)
+        holder = Service("pypsexectest", scm)
+        deleter = Service("pypsexectest", scm)
         try:
             # holder keeps a handle open so the service stays marked for
             # deletion after deleter has deleted it.
@@ -490,17 +572,15 @@ class TestServiceFunctional:
                 holder.close()
                 deleter.close()
 
-    def test_open_service_with_invalid_name(self, session: Session) -> None:
-        service = Service(b"\x00 a service".decode("utf-8"), session)
-        service.open()
+    def test_open_service_with_invalid_name(self, scm: SCManager) -> None:
+        service = Service(b"\x00 a service".decode("utf-8"), scm)
         with pytest.raises(SCMRException) as exc:
             service.stop()
         service.close()
         assert str(exc.value) == "Exception calling ROpenServiceW. Code: 123, Msg: ERROR_INVALID_NAME"
 
-    def test_start_an_already_started_service(self, session: Session) -> None:
-        service = self._create_dummy_stopped_service(session)
-        service.open()
+    def test_start_an_already_started_service(self, scm: SCManager) -> None:
+        service = self._create_dummy_stopped_service(scm)
 
         try:
             service.start()
@@ -509,16 +589,15 @@ class TestServiceFunctional:
             service.delete()
             service.close()
 
-    def test_manage_dummy_service(self, session: Session) -> None:
-        service = self._create_dummy_stopped_service(session)
-        service.open()
-        scmr = service._get_scmr()[0]
+    def test_manage_dummy_service(self, scm: SCManager) -> None:
+        service = self._create_dummy_stopped_service(scm)
+        scmr = scm.get()[0]
 
         try:
             # test multiple calls to open
-            expected = service._scmr_handle
-            service.open()
-            actual = service._scmr_handle
+            expected = scm.get()
+            scm.open()
+            actual = scm.get()
             assert actual == expected
 
             # start the test baseline as a stopped service
