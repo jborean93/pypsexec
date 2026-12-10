@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 - TBD
+## 0.4.0 - 2026-12-10
 
 * Dropped old Python versions, new minimum is 3.11
 * Added support for Python 3.15
