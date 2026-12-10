@@ -16,6 +16,7 @@ class Connection:
     port: int
     transport: object | None
     # Set from the negotiate response in connect().
+    max_read_size: int | None
     max_write_size: int | None
     supports_multi_credit: bool
     # Guarded by sequence_lock, the message ids available to send with, high - low is the available credits.

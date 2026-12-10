@@ -272,6 +272,9 @@ class OutputPipeReader(threading.Thread):
         self._output_target = target
         self._output_lock = lock
         self._first_sent = first_sent
+        # Each read is a full SMB round trip and returns whatever is in the pipe up to this size, use the largest
+        # read that costs 1 credit, capped by what the server allows, to limit the round trips for large output.
+        self._read_size = min(self._connection.max_read_size or MAX_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE)
         self._pipe = open_pipe(
             tree,
             name,
@@ -290,7 +293,7 @@ class OutputPipeReader(threading.Thread):
             while True:
                 # get the read request and sent it so we can let the parent
                 # thread know it can continue before we are blocked by the read
-                read_msg, read_resp_func = self._pipe.read(0, 1024, send=False)
+                read_msg, read_resp_func = self._pipe.read(0, self._read_size, send=False)
                 log.debug("Sending SMB Read request for Output Named Pipe: %s" % self.name)
                 request = self._connection.send(read_msg, sid=self._sid, tid=self._tid)
                 self._first_sent.set()
