@@ -9,7 +9,8 @@ from smbprotocol.header import NtStatus as NtStatus
 from smbprotocol.header import SMB2HeaderResponse
 from smbprotocol.structure import Structure
 
-class Request: ...
+class Request:
+    def cancel(self) -> None: ...
 
 class Connection:
     server_name: str

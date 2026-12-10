@@ -17,6 +17,7 @@ from smbprotocol import (
 )
 from smbprotocol.connection import (
     NtStatus,
+    Request,
 )
 from smbprotocol.exceptions import (
     SMBResponseException,
@@ -236,6 +237,9 @@ _PIPE_CLOSE_ERRORS = (
 
 
 class OutputPipeReader(threading.Thread):
+    # How long close() waits for the thread to stop after cancelling its read.
+    _CANCEL_TIMEOUT: t.ClassVar[float] = 5
+
     def __init__(
         self,
         tree: TreeConnect,
@@ -252,6 +256,9 @@ class OutputPipeReader(threading.Thread):
         self.exception so the caller can re-raise it after close() is called.
         If writing to the target fails the pipe is still drained so the remote
         process isn't blocked.
+
+        Once close() returns nothing more is written to target, see close()
+        for how a pipe that is still open is stopped.
 
         :param tree: The SMB tree connected to IPC$
         :param name: The name of the output Named Pipe
@@ -272,6 +279,11 @@ class OutputPipeReader(threading.Thread):
         self._output_target = target
         self._output_lock = lock
         self._first_sent = first_sent
+        # Set by close() to stop reading, guarded by _request_lock with _request, the outstanding read to cancel, so
+        # a read is either sent before the stop is seen by close() or not sent at all.
+        self._stop_reading = threading.Event()
+        self._request_lock = threading.Lock()
+        self._request: Request | None = None
         # Each read is a full SMB round trip and returns whatever is in the pipe up to this size, use the largest
         # read that costs 1 credit, capped by what the server allows, to limit the round trips for large output.
         self._read_size = min(self._connection.max_read_size or MAX_PAYLOAD_SIZE, MAX_PAYLOAD_SIZE)
@@ -293,9 +305,13 @@ class OutputPipeReader(threading.Thread):
             while True:
                 # get the read request and sent it so we can let the parent
                 # thread know it can continue before we are blocked by the read
-                read_msg, read_resp_func = self._pipe.read(0, self._read_size, send=False)
-                log.debug("Sending SMB Read request for Output Named Pipe: %s" % self.name)
-                request = self._connection.send(read_msg, sid=self._sid, tid=self._tid)
+                with self._request_lock:
+                    if self._stop_reading.is_set():
+                        break
+                    read_msg, read_resp_func = self._pipe.read(0, self._read_size, send=False)
+                    log.debug("Sending SMB Read request for Output Named Pipe: %s" % self.name)
+                    request = self._connection.send(read_msg, sid=self._sid, tid=self._tid)
+                    self._request = request
                 self._first_sent.set()
                 try:
                     log.debug("Reading SMB Read response for Output Named Pipe: %s" % self.name)
@@ -304,7 +320,9 @@ class OutputPipeReader(threading.Thread):
                 except SMBResponseException as exc:
                     # if the error was the pipe was broken exit the loop
                     # otherwise the error is serious so throw it
-                    if exc.status in _PIPE_CLOSE_ERRORS:
+                    if exc.status in _PIPE_CLOSE_ERRORS or (
+                        exc.status == NtStatus.STATUS_CANCELLED and self._stop_reading.is_set()
+                    ):
                         log.debug(
                             "%s received for Output Named Pipe: %s, ending thread"
                             % (str(exc.header["status"]), self.name)
@@ -314,7 +332,8 @@ class OutputPipeReader(threading.Thread):
 
                 self._write(pipe_out)
 
-            self._flush()
+            if not self._stop_reading.is_set():
+                self._flush()
         except BaseException as exc:
             self.exception = exc
             log.debug("Output Named Pipe %s thread failed", self.name, exc_info=True)
@@ -337,6 +356,9 @@ class OutputPipeReader(threading.Thread):
 
         try:
             with self._output_lock:
+                if self._stop_reading.is_set():
+                    # close() has given up on the pipe, the caller no longer expects any output.
+                    return
                 if isinstance(target, OutputPipe):
                     target.handle_output(output)
                 else:
@@ -354,8 +376,45 @@ class OutputPipeReader(threading.Thread):
             with self._output_lock:
                 flush()
 
-    def close(self) -> None:
+    def close(self, cancel: bool = False, timeout: float | None = 5) -> None:
+        """
+        Waits for the thread to finish reading the pipe. Nothing more is
+        written to the target once this returns.
+
+        :param cancel: Stop reading straight away by cancelling the
+            outstanding read, any output not yet read is discarded. Used when
+            the caller has failed and no longer wants the output. If False the
+            remote end has closed, or is about to close, the pipe so the
+            thread is given time to read the remaining output. It is only
+            cancelled if the pipe is still open after that, like when a child
+            process of the executable has inherited it and is still running.
+        :param timeout: The seconds to wait for the remote end to close the
+            pipe when cancel is False, None waits until it is closed.
+        """
         log.info("Closing Output Named Pipe: %s" % self.name)
-        self.join(timeout=5)
+        if not cancel:
+            self.join(timeout=timeout)
+            if not self.is_alive():
+                return
+
+            warnings.warn(
+                f"Timeout while waiting for pipe thread to close: {self.name}. The remote pipe is still open, a "
+                + "process started by the executable may still be running with it, any further output is discarded. "
+                + "Set output_close_timeout on run_executable() to wait longer",
+                TheadCloseTimeoutWarning,
+            )
+
+        self._stop_reading.set()
+        with self._request_lock:
+            request = self._request
+        if request is not None:
+            try:
+                request.cancel()
+            except Exception:
+                log.debug("Failed to cancel read of Output Named Pipe %s", self.name, exc_info=True)
+
+        self.join(timeout=self._CANCEL_TIMEOUT)
         if self.is_alive():
-            warnings.warn("Timeout while waiting for pipe thread to close: %s" % self.name, TheadCloseTimeoutWarning)
+            # The stop flag stops the thread writing anything else to the target, it is a daemon thread so will not
+            # stop the interpreter from exiting.
+            log.warning("Output Named Pipe %s thread did not stop after its read was cancelled", self.name)

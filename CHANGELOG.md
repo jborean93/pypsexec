@@ -20,6 +20,12 @@
     * Passing an object with `asynchronous` or `interactive` set raises an error as no output is available, like `stdin` already does
     * Passing a `pypsexec.pipe.OutputPipe` class is deprecated and will be removed in a future version
     * Errors raised while reading or handling the output are now raised by `run_executable()` instead of being lost in the background thread
+* `run_executable()` now closes its pipes and SMB tree connection if it fails part way, like when the `stdin` input or `stdout`/`stderr` object raises an error, or on `KeyboardInterrupt`
+    * The output is no longer read or written to the `stdout`/`stderr` object once `run_executable()` has raised the error, the remote process may still be running
+* `run_executable()` no longer keeps writing to the `stdout`/`stderr` object after returning when the output pipe is still open 5 seconds after the process has finished, like when the process started a background process that inherited it
+    * The `TheadCloseTimeoutWarning` warning is still emitted and any further output is discarded
+    * Added the `output_close_timeout` keyword argument to `run_executable()` to control how long to wait for the output pipes to close once the process has finished, defaults to `5` seconds, set to `-1` to wait until they are closed
+    * The stdout and stderr pipes now share the timeout instead of waiting up to 5 seconds each
 * Improved the speed of receiving large `stdout` and `stderr` output, the output pipes are now read in up to 64KiB chunks instead of 1KiB
 * Fixed `create_service()` failing to recreate a service that was deleted earlier on the same connection
 * `remove_service()` and `cleanup()` no longer fail with `ERROR_SERVICE_MARKED_FOR_DELETE` when the service has already been deleted, like by `cleanup()` on another client
